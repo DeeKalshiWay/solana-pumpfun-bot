@@ -183,6 +183,12 @@ Paper mode, REALISTIC_PAPER_SIM=1, single canonical run:
 Earlier snapshots circulating elsewhere (1,521 trades / 7,100 % / etc.)
 are pre-realistic-friction-sim and superseded by the run above.
 
+## Wallet watcher ($0/month, paper only)
+
+`python -m watcher run` follows proven pump.fun wallets on free data and sends Telegram
+alerts when several of them buy the same token, with rug flags on each alert. It never
+trades. See [watcher/README.md](watcher/README.md).
+
 ## Quick start
 
 ### Docker (recommended)
