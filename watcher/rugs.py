@@ -20,8 +20,12 @@ def bonding_curve_pda(mint: str) -> str | None:
         from solders.pubkey import Pubkey
     except ImportError:
         return None
+    try:
+        mint_key = Pubkey.from_string(mint)
+    except ValueError:
+        return None  # not a valid address
     prog = Pubkey.from_string(PUMP_PROGRAM)
-    pda, _ = Pubkey.find_program_address([b"bonding-curve", bytes(Pubkey.from_string(mint))], prog)
+    pda, _ = Pubkey.find_program_address([b"bonding-curve", bytes(mint_key)], prog)
     return str(pda)
 
 
