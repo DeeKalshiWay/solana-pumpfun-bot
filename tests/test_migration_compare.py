@@ -93,7 +93,7 @@ def test_fees_from_dexscreener_volume() -> None:
               "txns": {"h24": {"buys": 900, "sells": 600}}},
              {"dexId": "raydium", "volume": {"h24": 99999}}]
     fees, txns = fees_from_pairs(pairs, sol_usd=200.0, fee_rate_pct=1.25)
-    assert round(fees, 3) == 2.5 and txns == 1500
+    assert fees is not None and round(fees, 3) == 2.5 and txns == 1500
     assert fees_from_pairs([], 200.0, 1.25) == (None, None)
 
 
@@ -136,6 +136,7 @@ def test_top_holders_leave_out_curve_and_pool() -> None:
     rpc = _Rpc({"getTokenLargestAccounts": {"value": accts},
                 "getMultipleAccounts": {"value": infos}})
     top1, top10 = asyncio.run(top_holder_pcts(rpc, MINT, {"CURVE"}))
+    assert top1 is not None and top10 is not None
     assert round(top1, 2) == 4.0 and round(top10, 2) == 5.0
 
 
