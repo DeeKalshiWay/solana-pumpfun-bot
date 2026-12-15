@@ -5,6 +5,8 @@
     python -m watcher discover MINT [...] score the early buyers of tokens that ran
     python -m watcher report              roster, scores and paper results
     python -m watcher ruggers             rebuild the rugger blacklist from past alerts
+    python -m watcher rugcheck MINT [...] rug pull risk score (0-100) for any coin
+    python -m watcher rugtest             forward-test the rug catcher on live launches
     python -m watcher backup [DIR]        zip logs/ now
 """
 
@@ -70,6 +72,7 @@ def _report(s: Settings) -> None:
     for k, v in res["by_check"].items():
         print(f"  after {k}: {v['n']} checked, {v['hit_rate']:.0%} up, "
               f"mean {v['mean_pct']:+.0f}% (paper)")
+    _risk_report(store.alerts())
 
 
 def _ruggers(s: Settings) -> None:
@@ -85,6 +88,51 @@ def _ruggers(s: Settings) -> None:
     print(f"{added} new ruggers added; {len(load_ruggers(s.rugger_file))} on the blacklist")
 
 
+async def _rugcheck(s: Settings, mints: list[str]) -> None:
+    from watcher.rugscore import find_launch, full_score
+
+    rpc, ruggers = _rpc(s), load_ruggers(s.rugger_file)
+    try:
+        for m in mints:
+            creator, initial = await find_launch(rpc, m)
+            score, _ = await full_score(rpc, m, creator, initial, s, ruggers)
+            print(f"{m}\n  {score.line()}")
+    finally:
+        await rpc.close()
+
+
+async def _rugtest(s: Settings, a: argparse.Namespace) -> None:
+    from watcher.live import Watcher
+    from watcher.rugtest import format_report, run_test
+
+    w = Watcher(s)
+    try:
+        res = await run_test(w, a.listen, a.sample, a.check_after, a.hold, a.crash)
+    finally:
+        await w.rpc.close()
+    print(format_report(res["full"], res["quick"], res["base_rate"]))
+    print(f"Saved: {res['file']}")
+
+
+def _risk_report(alerts: list[dict]) -> None:
+    rows = [a for a in alerts if a.get("risk")]
+    if not rows:
+        return
+    print("\nRug risk at alert time vs paper result after the last check:")
+    for b in ("low", "caution", "high"):
+        outs = []
+        for a in rows:
+            if (a["risk"] or {}).get("band") != b:
+                continue
+            vals = [v for v in (a.get("outcomes") or {}).values() if v is not None]
+            if vals:
+                outs.append(vals[-1])
+        if outs:
+            crashed = sum(1 for v in outs if v <= -0.7) / len(outs)
+            print(f"  {b:8} {len(outs):>4} alerts, {crashed:.0%} crashed 70%+, "
+                  f"mean {100 * sum(outs) / len(outs):+.0f}%")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m watcher", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -95,6 +143,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("report")
     sub.add_parser("ruggers")
     sub.add_parser("backup").add_argument("dir", nargs="?")
+    sub.add_parser("rugcheck").add_argument("mints", nargs="+")
+    rt = sub.add_parser("rugtest")
+    rt.add_argument("--listen", type=float, default=20, help="minutes to collect launches")
+    rt.add_argument("--sample", type=int, default=40, help="coins to follow")
+    rt.add_argument("--check-after", type=float, default=3, help="minutes after launch to score")
+    rt.add_argument("--hold", type=float, default=30, help="minutes after scoring to judge")
+    rt.add_argument("--crash", type=float, default=0.7, help="price drop that counts as a rug")
     args = p.parse_args(argv)
     s = Settings()
 
@@ -113,6 +168,10 @@ def main(argv: list[str] | None = None) -> int:
         _report(s)
     elif args.cmd == "ruggers":
         _ruggers(s)
+    elif args.cmd == "rugcheck":
+        asyncio.run(_rugcheck(s, args.mints))
+    elif args.cmd == "rugtest":
+        asyncio.run(_rugtest(s, args))
     elif args.cmd == "backup":
         dest = args.dir or s.backup_dir
         if not dest:

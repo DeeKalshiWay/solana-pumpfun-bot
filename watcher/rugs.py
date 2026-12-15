@@ -99,7 +99,9 @@ async def launch_slot_buyers(rpc: Any, mint: str, creator: str, max_tx: int = 25
     sigs = await rpc.signatures(mint, limit=1000)
     if not sigs:
         return []
-    sigs = sorted(sigs, key=lambda s: s.get("slot", 0))
+    # The RPC lists newest first, also inside a slot: flip it so the creator's
+    # create transaction comes first among same-slot transactions.
+    sigs = sorted(reversed(sigs), key=lambda s: s.get("slot", 0))
     first = sigs[0].get("slot", 0)
     buyers: list[str] = []
     for s in sigs[:max_tx]:
@@ -132,12 +134,14 @@ async def rug_check(
     if holders:
         pct = top10_pct(holders)
         out["top10_pct"] = round(pct, 1)
+        out["top_owners"] = [o for o, _ in holders[:10]]
         if pct >= settings.top10_max_pct:
             flags.append(f"top 10 holders own {pct:.0f}%")
         if creator and creator in {o for o, _ in holders[:10]}:
             flags.append("creator is still a top-10 holder")
     linked = await launch_slot_buyers(rpc, mint, creator)
     out["launch_slot_buyers"] = len(linked)
+    out["linked_wallets"] = linked
     if len(linked) >= settings.linked_min_wallets:
         flags.append(f"{len(linked)} wallets bought in the launch slot (bundle)")
         top = {o for o, _ in holders[:10]}

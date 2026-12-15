@@ -22,14 +22,20 @@ def short(addr: str) -> str:
 
 
 def cluster_text(mint: str, wallets: list[str], scores: dict[str, dict[str, Any]],
-                 rug: dict[str, Any]) -> str:
+                 rug: dict[str, Any], risk: dict[str, Any] | None = None) -> str:
     lines = [f"👀 {len(wallets)} proven wallets bought {short(mint)} (PAPER, no trade placed)"]
     for w in wallets:
         s = scores.get(w, {})
         lines.append(f"• {short(w)}: {s.get('win_rate', 0):.0%} wins, "
                      f"{s.get('pnl_sol', 0):+.1f} SOL over {s.get('closed', 0)}")
-    flags = rug.get("flags") or []
-    lines.append("⚠️ " + "; ".join(flags) if flags else "✅ no rug flags")
+    if risk:
+        icon = {"high": "🚨", "caution": "⚠️"}.get(risk.get("band", ""), "✅")
+        why = "; ".join(risk.get("reasons") or []) or "no rug signs"
+        lines.append(f"{icon} Rug risk {risk.get('score', 0)}/100 "
+                     f"{str(risk.get('band', '')).upper()}: {why}")
+    else:
+        flags = rug.get("flags") or []
+        lines.append("⚠️ " + "; ".join(flags) if flags else "✅ no rug flags")
     lines.append(f"https://pump.fun/coin/{mint}")
     return "\n".join(lines)
 

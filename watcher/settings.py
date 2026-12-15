@@ -80,6 +80,18 @@ class Settings:
     top10_max_pct: float = field(default_factory=lambda: _f("WATCHER_TOP10_MAX_PCT", 45))
     linked_min_wallets: int = field(default_factory=lambda: _i("WATCHER_LINKED_WALLETS", 3))
 
+    # Rug pull catcher (risk score 0-100). See watcher/rugscore.py.
+    rug_high: int = field(default_factory=lambda: _i("WATCHER_RUG_HIGH", 60))
+    rug_caution: int = field(default_factory=lambda: _i("WATCHER_RUG_CAUTION", 30))
+    dev_selling_pct: float = field(default_factory=lambda: _f("WATCHER_DEV_SELLING_PCT", 0.3))
+    dev_bag_pct: float = field(default_factory=lambda: _f("WATCHER_DEV_BAG_PCT", 10))
+    serial_launches: int = field(default_factory=lambda: _i("WATCHER_SERIAL_LAUNCHES", 2))
+    fresh_max_tx: int = field(default_factory=lambda: _i("WATCHER_FRESH_MAX_TX", 5))
+    fresh_check_wallets: int = field(default_factory=lambda: _i("WATCHER_FRESH_CHECK", 8))
+    fresh_share: float = field(default_factory=lambda: _f("WATCHER_FRESH_SHARE", 0.5))
+    alert_high_risk_launches: bool = field(
+        default_factory=lambda: _b("WATCHER_ALERT_HIGH_RISK_LAUNCHES", False))
+
     # Discovery and backfill budgets.
     backfill_tx: int = field(default_factory=lambda: _i("WATCHER_BACKFILL_TX", 150))
     discovery_pages: int = field(default_factory=lambda: _i("WATCHER_DISCOVERY_PAGES", 3))
