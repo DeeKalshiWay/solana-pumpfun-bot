@@ -179,7 +179,31 @@ def _data():
         "blocked": list(reversed(blocked[-30:])),
         "blocked_count": len(blocked),
         "grad_live": _grad_live(),
+        "migration": _migration(px),
     }
+
+
+def _migration(px: float):
+    """Before vs after migration paper test (tools/migration_compare.py)."""
+    from tools import migration_compare as mc
+    if not os.path.exists(mc.STATE_FILE):
+        return None
+    try:
+        state = json.load(open(mc.STATE_FILE))
+        cfg = state.get("cfg") or {}
+        out = mc.comparison(state, px, int(cfg.get("min_trades", 20)))
+    except Exception:
+        return None
+    since = min((b.get("book_start", 0) for b in state["books"].values()), default=0)
+    ev = mc.read_log(since=since)
+    out["recent"] = [e for e in reversed(ev) if e.get("event") == "close"][:30]
+    out["filters"] = state.get("filters") or {}
+    out["cfg"] = cfg
+    cands = list((state.get("candidates") or {}).values())
+    out["checked"] = len(cands)
+    out["passed"] = sum(1 for c in cands if c.get("passed"))
+    out["age_s"] = round(_t.time() - os.path.getmtime(mc.STATE_FILE), 1)
+    return out
 
 
 def _grad_live():
@@ -221,6 +245,10 @@ HTML = """<!doctype html><html><head><meta charset=utf-8>
  <div class=k style="color:#f9e2af;font-size:12px;margin-bottom:6px;font-weight:600">🎓 GRADUATION RADAR — live bonding-curve race to 85 SOL</div>
  <div id=radar style="background:#11151c;border:1px solid #1e2430;border-radius:8px;padding:14px"></div>
  <div id=radar-sub style="color:#6c7086;font-size:11px;margin-top:6px"></div>
+</div>
+<div style="margin-bottom:18px">
+ <div class=k style="color:#89dceb;font-size:12px;margin-bottom:6px;font-weight:600">BEFORE vs AFTER MIGRATION &mdash; same filters, $500 paper each, same friction</div>
+ <div id=migr style="background:#11151c;border:1px solid #1e2430;border-radius:8px;padding:14px"></div>
 </div>
 <div class=cards id=cards></div>
 <div class=grid>
@@ -323,9 +351,32 @@ function drawRadar(g){
  sub.innerHTML=`grad book: <b>${g.balance_sol} SOL</b> · open ${g.open_positions} · tracking ${(g.tokens||[]).length} · `+
    `<span style="color:#f9e2af">│ entry ${g.entry_real_sol}</span> <span style="color:#a6e3a1">│ exit ${g.exit_real_sol}</span> <span style="color:#cba6f7">│ graduation 85</span>${stale}`;
 }
+function drawMigr(m){
+ const el=document.getElementById('migr');
+ if(!m){el.innerHTML='<div style="color:#6c7086">not running yet: python -m tools.migration_compare</div>';return;}
+ const sc=v=>v>0?'pos':v<0?'neg':'';
+ const col=(t,s)=>`<div style="min-width:260px"><div style="font-weight:600;margin-bottom:6px">${t}</div><div class=cards>`+
+   `<div class=card><div class="v ${sc(s.net_sol)}">${s.net_sol>0?'+':''}${s.net_sol} SOL</div><div class=k>net after costs ($${s.net_usd})</div></div>`+
+   card('trades',s.trades)+card('loss rate',s.loss_rate==null?'&mdash;':s.loss_rate+'%')+
+   card('avg win / loss',(s.avg_win_pct==null?'&mdash;':s.avg_win_pct+'%')+' / '+(s.avg_loss_pct==null?'&mdash;':s.avg_loss_pct+'%'))+
+   card('friction',s.friction_sol+' SOL')+card('failed / missed',s.failed_buys+' / '+s.missed)+
+   card('open',s.open_now)+card('balance','$'+s.balance_usd)+'</div></div>';
+ const f=m.filters||{},c=m.cfg||{},h=m.head_to_head||{};
+ const stale=m.age_s>60?` <span class=neg>state ${Math.round(m.age_s)}s old, the test may be stopped</span>`:'';
+ let html=`<div style="margin-bottom:10px"><b>${esc(m.verdict)}</b>${stale}</div>`+
+  `<div class=grid>${col('Buy BEFORE migration (bonding curve)',m.pre)}${col('Buy AFTER migration (PumpSwap)',m.post)}</div>`+
+  `<div style="color:#6c7086;margin-top:6px">Filters: fees paid &ge; ${esc(f.min_fees_sol)} SOL &middot; holders &ge; ${esc(f.min_holders)} &middot; top holder &le; ${esc(f.max_top1_pct)}% &middot; top 10 &le; ${esc(f.max_top10_pct)}% &middot; unknown signal: ${esc(f.unknown)}`+
+  ` &middot; read at ${esc(c.decision_sol)} SOL &middot; before buys below ${esc(c.pre_max_sol)} SOL &middot; after waits ${esc(c.post_wait_s)}s`+
+  ` &middot; exits TP ${esc(c.tp_pct)}% / SL ${esc(c.sl_pct)}% / ${esc(c.max_hold_min)}m &middot; size ${esc(c.size_pct)}%</div>`+
+  `<div style="color:#6c7086">Coins checked ${+m.checked||0}, passed ${+m.passed||0} &middot; same coin traded both ways: ${+h.coins||0} (before better ${+h.pre_better||0}, after better ${+h.post_better||0})</div>`;
+ let rc='<table><tr><th>token</th><th>side</th><th>closed</th><th>exit</th><th>net %</th><th>pnl SOL</th><th>fees paid</th><th>holders</th><th>top1 %</th><th>top10 %</th><th>hold</th></tr>';
+ for(const r of (m.recent||[]))rc+=`<tr><td>${esc(r.symbol)}</td><td>${r.strategy==='pre'?'before':'after'}</td><td>${fmtTime(r.ts)}</td><td>${esc(r.exit_reason)}</td><td class=${sc(r.net_pct)}>${esc(r.net_pct)}</td><td class=${sc(r.pnl_sol)}>${esc(r.pnl_sol)}</td><td>${esc(r.fees_sol_paid??'')}</td><td>${esc(r.holders??'')}</td><td>${esc(r.top1_pct??'')}</td><td>${esc(r.top10_pct??'')}</td><td>${fmtHold(r.hold_s)}</td></tr>`;
+ el.innerHTML=html+rc+'</table>';
+}
 async function tick(){
  const d=await (await fetch('/data')).json(),s=d.stats;
  drawRadar(d.grad_live);
+ drawMigr(d.migration);
  const sc=v=>v>0?'pos':v<0?'neg':'';
  const seed=s.seed_usd?`$${s.seed_usd} (${s.seed_sol} SOL @ $${s.sol_usd_at_start})`:`${s.seed_sol} SOL`;
  document.getElementById('sub').textContent='pump.fun bonding-curve scalp (paper, no real money)'+(d.grad_live?'':' · sniper offline')+' · seed '+seed+' · SOL now $'+s.sol_price_usd+' · updated '+new Date().toLocaleTimeString();
