@@ -24,7 +24,8 @@ from watcher.log import logger
 from watcher.outcomes import outcome_pct
 from watcher.parse import PUMP_AMM, PUMP_PROGRAM, Trade, parse_trade
 from watcher.rpc import Budget, BudgetExceeded, Rpc
-from watcher.rugs import curve_price, rug_check
+from watcher.rugs import curve_price
+from watcher.rugscore import LaunchHistory, full_score, quick_score
 from watcher.settings import Settings
 from watcher.store import Store, add_ruggers, load_ruggers
 
@@ -38,6 +39,8 @@ class Watcher:
         self.cluster = ClusterDetector(self.s.cluster_min_wallets, self.s.cluster_window_s)
         self.ruggers = load_ruggers(self.s.rugger_file)
         self.launches: OrderedDict[str, dict[str, Any]] = OrderedDict()  # mint -> create event
+        self.history = LaunchHistory()
+        self.risk_counts = {"low": 0, "caution": 0, "high": 0}
         self.discover_q: asyncio.Queue[str] = asyncio.Queue(maxsize=500)
         self.seen_sigs: OrderedDict[str, None] = OrderedDict()
         self._roster_changed = asyncio.Event()
@@ -80,17 +83,22 @@ class Watcher:
         launch = self.launches.get(mint, {})
         creator = launch.get("traderPublicKey", "")
         initial = float(launch.get("initialBuy") or 0)
+        risk = None
         try:
-            rug = await rug_check(self.rpc, mint, creator, initial, self.s, self.ruggers)
+            score, rug = await full_score(self.rpc, mint, creator, initial, self.s,
+                                          self.ruggers, create=launch.get("create"),
+                                          history=self.history,
+                                          base=(launch.get("quick_risk") or {}).get("checks"))
+            risk = score.to_dict()
             entry, _ = await curve_price(self.rpc, mint)
         except BudgetExceeded:
             rug, entry = {"flags": ["rug check skipped: daily RPC cap reached"]}, 0.0
         entry = entry or trigger.price
         scores = {w: self.store.wallets.get(w, {}) for w in wallets}
-        alerts.send(alerts.cluster_text(mint, wallets, scores, rug))
+        alerts.send(alerts.cluster_text(mint, wallets, scores, rug, risk))
         record: dict[str, Any] = {
             "kind": "cluster", "ts": int(time.time()), "mint": mint, "creator": creator,
-            "wallets": wallets, "entry_price": entry, "rug": rug, "outcomes": {},
+            "wallets": wallets, "entry_price": entry, "rug": rug, "risk": risk, "outcomes": {},
         }
         start = time.monotonic()
         for minutes in self.s.outcome_checks_min:
@@ -210,13 +218,21 @@ class Watcher:
         if not mint:
             return
         if data.get("txType") == "create":
-            self.launches[mint] = {k: data.get(k) for k in ("traderPublicKey", "initialBuy",
-                                                             "name", "symbol")}
+            create = {k: data.get(k) for k in ("mint", "traderPublicKey", "initialBuy",
+                                               "name", "symbol")}
+            # Score before recording, so this launch doesn't count as its own copycat.
+            quick = quick_score(create, self.history, self.ruggers, self.s)
+            self.history.record(create)
+            self.risk_counts[quick.band] += 1
+            self.launches[mint] = {**create, "create": create, "quick_risk": quick.to_dict()}
             while len(self.launches) > 20000:
                 self.launches.popitem(last=False)
             creator = data.get("traderPublicKey", "")
             if creator in self.ruggers:
                 alerts.send(alerts.rugger_launch_text(mint, creator, data.get("name", "")))
+            elif quick.band == "high" and self.s.alert_high_risk_launches:
+                alerts.send(f"{quick.line()}\nNew launch {data.get('name') or alerts.short(mint)}"
+                            f" (PAPER)\nhttps://pump.fun/coin/{mint}")
         elif data.get("txType") not in ("buy", "sell"):
             # Anything else on this socket with a mint is a graduation: the
             # token's early buyers are candidates for the roster.
@@ -242,7 +258,9 @@ class Watcher:
             if set(self.roster()) != before:
                 self._roster_changed.set()
             used = getattr(getattr(self.rpc, "budget", None), "used", "?")
-            logger.info(f"[watcher] roster {len(self.roster())}, RPC calls today {used}")
+            logger.info(f"[watcher] roster {len(self.roster())}, RPC calls today {used}, "
+                        f"launch risk last hour {self.risk_counts}")
+            self.risk_counts = {"low": 0, "caution": 0, "high": 0}
 
     async def backup_loop(self) -> None:
         if not self.s.backup_dir:

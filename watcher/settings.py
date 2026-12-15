@@ -37,9 +37,14 @@ def _b(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _real(value: str) -> str:
+    """'' for unset values and .env.example placeholders like YOUR_HELIUS_KEY_HERE."""
+    return "" if not value or "YOUR_" in value else value
+
+
 def _rpc_url() -> str:
-    url = os.getenv("WATCHER_RPC_URL") or os.getenv("RPC_URL", "")
-    key = os.getenv("HELIUS_API_KEY", "")
+    url = _real(os.getenv("WATCHER_RPC_URL", "")) or _real(os.getenv("RPC_URL", ""))
+    key = _real(os.getenv("HELIUS_API_KEY", ""))
     if not url and key:
         url = f"https://mainnet.helius-rpc.com/?api-key={key}"
     return url or "https://api.mainnet-beta.solana.com"
@@ -79,6 +84,18 @@ class Settings:
     dev_dump_pct: float = field(default_factory=lambda: _f("WATCHER_DEV_DUMP_PCT", 0.8))
     top10_max_pct: float = field(default_factory=lambda: _f("WATCHER_TOP10_MAX_PCT", 45))
     linked_min_wallets: int = field(default_factory=lambda: _i("WATCHER_LINKED_WALLETS", 3))
+
+    # Rug pull catcher (risk score 0-100). See watcher/rugscore.py.
+    rug_high: int = field(default_factory=lambda: _i("WATCHER_RUG_HIGH", 60))
+    rug_caution: int = field(default_factory=lambda: _i("WATCHER_RUG_CAUTION", 30))
+    dev_selling_pct: float = field(default_factory=lambda: _f("WATCHER_DEV_SELLING_PCT", 0.3))
+    dev_bag_pct: float = field(default_factory=lambda: _f("WATCHER_DEV_BAG_PCT", 10))
+    serial_launches: int = field(default_factory=lambda: _i("WATCHER_SERIAL_LAUNCHES", 2))
+    fresh_max_tx: int = field(default_factory=lambda: _i("WATCHER_FRESH_MAX_TX", 5))
+    fresh_check_wallets: int = field(default_factory=lambda: _i("WATCHER_FRESH_CHECK", 8))
+    fresh_share: float = field(default_factory=lambda: _f("WATCHER_FRESH_SHARE", 0.5))
+    alert_high_risk_launches: bool = field(
+        default_factory=lambda: _b("WATCHER_ALERT_HIGH_RISK_LAUNCHES", False))
 
     # Discovery and backfill budgets.
     backfill_tx: int = field(default_factory=lambda: _i("WATCHER_BACKFILL_TX", 150))

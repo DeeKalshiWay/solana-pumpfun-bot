@@ -9,6 +9,9 @@ auto-refreshing page at http://localhost:8770 with:
   - realized paper equity curve (balance trajectory, custom SVG)
   - headline stats: balance, return, win rate, drawdown
   - per-token attribution + recent closes
+  - every simulated trade with what friction cost it (fees, sandwich bots,
+    migration haircut, dropped and failed txs), friction totals, and the
+    coins the rug gate blocked
 
 Reads logs/graduation_trades.jsonl only. (The module keeps the legacy name
 `copy_dashboard` / port 8770 because run_dashboard_forever.ps1 and the
@@ -20,6 +23,7 @@ Run: python -m tools.copy_dashboard        # then open http://localhost:8770
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import statistics as st
@@ -27,20 +31,34 @@ import time as _t
 
 from aiohttp import web
 
+from tools.grad_friction import sol_usd_price
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GRAD_LOG = os.path.join(ROOT, "logs", "graduation_trades.jsonl")
 GRAD_LIVE = os.path.join(ROOT, "logs", "graduation_live.json")
 GRAD_STATE = os.path.join(ROOT, "logs", "graduation_state.json")
 PORT = 8770
 SEED_SOL_DEFAULT = 5.0
-SOL_PRICE_USD = 85.0        # same constant grad_report uses for its $ figures
+SOL_PRICE_USD = 85.0        # fallback when the live price can't be fetched
+_PX: dict = {"ts": 0.0, "px": None}
 
 
-def _read():
-    """Every open/close from the graduation-sniper log."""
+def _sol_price() -> float:
+    """Live SOL/USD, refreshed every 2 minutes; falls back to the book's start price."""
+    if _t.time() - _PX["ts"] > 120:
+        _PX["ts"] = _t.time()
+        px = sol_usd_price(timeout=4)
+        if px:
+            _PX["px"] = px
+    return _PX["px"] or 0.0
+
+
+def _read(since: float = 0.0):
+    """Every open/close (plus entry failures and rug blocks) in the current book."""
     opens, closes = [], []
+    fails, blocked = [], []
     if not os.path.exists(GRAD_LOG):
-        return opens, closes
+        return opens, closes, fails, blocked
     for line in open(GRAD_LOG, encoding="utf-8"):
         line = line.strip()
         if not line:
@@ -49,33 +67,45 @@ def _read():
             r = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if r.get("ts", 0) < since:
+            continue  # an older book
         e = r.get("event")
         if e == "open":
             opens.append(r)
         elif e == "close":
             closes.append(r)
-        # skip / shadow_outcome / tail_* events are ignored for equity math
-    return opens, closes
+        elif e == "entry_fail":
+            fails.append(r)
+        elif e == "skip" and str(r.get("reason", "")).startswith("rug "):
+            blocked.append(r)
+        # other skips / shadow_outcome / tail_* events are ignored for equity math
+    return opens, closes, fails, blocked
 
 
 def _grad_state() -> dict:
     """Seed + open-position count from the sniper's state file."""
-    seed_sol, open_count = SEED_SOL_DEFAULT, 0
+    seed_sol, open_count, acct = SEED_SOL_DEFAULT, 0, {}
     if os.path.exists(GRAD_STATE):
         try:
             s = json.load(open(GRAD_STATE))
-            seed_sol = (s.get("account") or {}).get("seed_sol", SEED_SOL_DEFAULT)
+            acct = s.get("account") or {}
+            seed_sol = acct.get("seed_sol", SEED_SOL_DEFAULT)
             open_count = len(s.get("positions") or {})
         except Exception:
             pass
-    return {"seed_sol": seed_sol, "open_count": open_count}
+    return {"seed_sol": seed_sol, "open_count": open_count,
+            "seed_usd": acct.get("seed_usd"),
+            "sol_usd_at_start": acct.get("sol_usd_at_start"),
+            "book_start": acct.get("book_start", 0.0),
+            "fees_sol": acct.get("fees_sol", 0.0)}
 
 
 def _data():
-    opens, closes = _read()
-    closes.sort(key=lambda c: c.get("ts", 0))
     gs = _grad_state()
+    opens, closes, fails, blocked = _read(gs["book_start"] or 0.0)
+    closes.sort(key=lambda c: c.get("ts", 0))
     seed_sol = gs["seed_sol"] or SEED_SOL_DEFAULT
+    px = _sol_price() or gs["sol_usd_at_start"] or SOL_PRICE_USD
 
     # equity = balance trajectory (seed + cumulative realized PnL)
     bal, equity, peak, max_dd = seed_sol, [], seed_sol, 0.0
@@ -104,13 +134,36 @@ def _data():
     by_token = dict(sorted(by_token.items(),
                            key=lambda kv: -abs(kv[1]["net"])))
 
+    # friction: what the market took on top of the curve math
+    def tot(rows, k):
+        return sum(float(r.get(k) or 0.0) for r in rows)
+    fail_fees = tot(fails, "fee_sol")
+    friction = {
+        "tx_fees_sol": round(tot(closes, "fees_sol") + fail_fees, 5),
+        "sandwich_sol": round(tot(closes, "mev_sol"), 5),
+        "haircut_sol": round(tot(closes, "haircut_sol"), 5),
+        "failed_buy_fees_sol": round(fail_fees, 5),
+        "reverted": sum(1 for f in fails if "revert" in str(f.get("reason"))),
+        "failed": sum(1 for f in fails if f.get("reason") == "tx_failed"),
+        "dropped_given_up": sum(1 for f in fails if f.get("reason") == "tx_dropped"),
+        "drops_retried": int(tot(opens, "drops") + tot(closes, "drops")),
+        "sell_fails": int(tot(closes, "sell_fails")),
+        "sandwiched": sum(1 for o in opens if (o.get("mev_pct") or 0) > 0),
+    }
+    friction["total_sol"] = round(friction["tx_fees_sol"] + friction["sandwich_sol"]
+                                  + friction["haircut_sol"], 5)
+    friction["total_usd"] = round(friction["total_sol"] * px, 2)
+
     return {
         "stats": {
             "seed_sol": round(seed_sol, 4),
-            "sol_price_usd": SOL_PRICE_USD,
+            "seed_usd": gs["seed_usd"],
+            "sol_usd_at_start": gs["sol_usd_at_start"],
+            "sol_price_usd": round(px, 2),
             "balance_sol": round(cur_bal_sol, 4),
-            "balance_usd": round(cur_bal_sol * SOL_PRICE_USD, 2),
+            "balance_usd": round(cur_bal_sol * px, 2),
             "net_sol": round(cum_pnl, 4),
+            "net_usd": round(cum_pnl * px, 2),
             "return_pct": round((cur_bal_sol / seed_sol - 1) * 100, 1)
                           if seed_sol > 0 else None,
             "max_dd_pct": round(max_dd, 1),
@@ -120,7 +173,11 @@ def _data():
         },
         "equity": equity,
         "by_token": by_token,
-        "recent": list(reversed(closes[-15:])),
+        "recent": list(reversed(closes[-50:])),
+        "friction": friction,
+        "fails": list(reversed(fails[-20:])),
+        "blocked": list(reversed(blocked[-30:])),
+        "blocked_count": len(blocked),
         "grad_live": _grad_live(),
     }
 
@@ -138,7 +195,9 @@ def _grad_live():
 
 
 async def data_handler(_req):
-    return web.json_response(_data())
+    # _data may fetch the SOL price over the network: keep it off the event loop
+    loop = asyncio.get_running_loop()
+    return web.json_response(await loop.run_in_executor(None, _data))
 
 
 HTML = """<!doctype html><html><head><meta charset=utf-8>
@@ -171,10 +230,25 @@ HTML = """<!doctype html><html><head><meta charset=utf-8>
    <table id=bt><tr><th>token</th><th>trades</th><th>net SOL</th></tr></table></div>
 </div>
 <div style="margin-top:18px">
- <div class=k style="color:#6c7086;font-size:11px;margin-bottom:4px">RECENT CLOSES</div>
- <table id=recent><tr><th>token</th><th>exit</th><th>net %</th><th>pnl SOL</th><th>hold</th></tr></table>
+ <div class=k style="color:#6c7086;font-size:11px;margin-bottom:4px">FRICTION (what fees, sandwich bots and failed txs cost the book)</div>
+ <div class=cards id=fric></div>
+</div>
+<div style="margin-top:6px">
+ <div class=k style="color:#6c7086;font-size:11px;margin-bottom:4px">EVERY TRADE (newest first, last 50)</div>
+ <table id=recent></table>
+</div>
+<div style="margin-top:18px">
+ <div class=k style="color:#6c7086;font-size:11px;margin-bottom:4px">BUYS THAT NEVER FILLED</div>
+ <table id=fails></table>
+</div>
+<div style="margin-top:18px">
+ <div class=k style="color:#f38ba8;font-size:11px;margin-bottom:4px">COINS THE RUG CATCHER BLOCKED</div>
+ <table id=blocked></table>
 </div>
 <script>
+function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function n(v,d){v=+v||0;return v.toFixed(d==null?4:d)}
+function fmtTime(ts){return ts?new Date(ts*1000).toLocaleString():''}
 function fmtHold(s){s=+s||0;return s<90?s+'s':s<5400?Math.round(s/60)+'m':Math.round(s/3600)+'h'}
 const SVG_NS='http://www.w3.org/2000/svg';
 function svgEl(tag,attrs,text){
@@ -232,7 +306,7 @@ function drawRadar(g){
    const tag=t.in_position?' 🟢 IN POSITION':(t.flagged?` ⛔ ${t.flagged}`:'');
    h+=`<div style="margin:7px 0">
      <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:2px">
-       <span><b>${t.symbol}</b>${tag}</span>
+       <span><b>${esc(t.symbol)}</b>${esc(tag)}</span>
        <span><span style="color:${velCol}">${vel} SOL/5m</span> · steps ${t.steps} · <b>${t.real_sol}</b>/85 SOL</span>
      </div>
      <div style="position:relative;height:16px;background:#181c26;border-radius:4px;overflow:hidden">
@@ -253,24 +327,38 @@ async function tick(){
  const d=await (await fetch('/data')).json(),s=d.stats;
  drawRadar(d.grad_live);
  const sc=v=>v>0?'pos':v<0?'neg':'';
- const seed=`$${(s.seed_sol*s.sol_price_usd).toFixed(0)} (${s.seed_sol} SOL @ $${s.sol_price_usd})`;
- document.getElementById('sub').textContent='pump.fun bonding-curve scalp (paper)'+(d.grad_live?'':' · sniper offline')+' · seed '+seed+' · updated '+new Date().toLocaleTimeString();
+ const seed=s.seed_usd?`$${s.seed_usd} (${s.seed_sol} SOL @ $${s.sol_usd_at_start})`:`${s.seed_sol} SOL`;
+ document.getElementById('sub').textContent='pump.fun bonding-curve scalp (paper, no real money)'+(d.grad_live?'':' · sniper offline')+' · seed '+seed+' · SOL now $'+s.sol_price_usd+' · updated '+new Date().toLocaleTimeString();
  const ret = s.return_pct;
  document.getElementById('cards').innerHTML=
    `<div class=card style="border-color:#89b4fa"><div class="v ${sc(ret)}">${ret==null?'—':(ret>0?'+':'')+ret+'%'}</div><div class=k>return</div></div>`+
    `<div class=card style="border-color:#89b4fa"><div class="v ${sc(s.net_sol)}">${s.balance_sol} SOL</div><div class=k>balance ${s.balance_usd!=null?'($'+s.balance_usd+')':''}</div></div>`+
-   `<div class=card><div class="v ${sc(s.net_sol)}">${s.net_sol>0?'+':''}${s.net_sol}</div><div class=k>net SOL</div></div>`+
+   `<div class=card><div class="v ${sc(s.net_sol)}">${s.net_sol>0?'+':''}${s.net_sol}</div><div class=k>trading P&amp;L SOL ($${s.net_usd})</div></div>`+
    card('win rate',s.win_rate==null?'—':s.win_rate+'%')+
    card('closed',s.closed)+card('open now',s.open_now)+
    `<div class=card><div class="v neg">${s.max_dd_pct}%</div><div class=k>max drawdown</div></div>`+
-   card('avg size',s.avg_size_sol==null?'—':s.avg_size_sol+' SOL');
+   card('avg size',s.avg_size_sol==null?'—':s.avg_size_sol+' SOL')+
+   card('rug blocked',d.blocked_count);
  draw(d.equity, s.seed_sol);
  let bt='<tr><th>token</th><th>trades</th><th>net SOL</th></tr>';
- for(const[sym,o]of Object.entries(d.by_token))bt+=`<tr><td>${sym}</td><td>${o.trades}</td><td class=${sc(o.net)}>${o.net>0?'+':''}${o.net}</td></tr>`;
+ for(const[sym,o]of Object.entries(d.by_token))bt+=`<tr><td>${esc(sym)}</td><td>${o.trades}</td><td class=${sc(o.net)}>${o.net>0?'+':''}${o.net}</td></tr>`;
  document.getElementById('bt').innerHTML=bt;
- let rc='<tr><th>token</th><th>exit</th><th>net %</th><th>pnl SOL</th><th>hold</th></tr>';
- for(const c of d.recent)rc+=`<tr><td>${c.symbol||'?'}</td><td>${c.exit_reason||'?'}</td><td class=${sc(c.net_pct)}>${c.net_pct}</td><td class=${sc(c.pnl_sol)}>${c.pnl_sol}</td><td>${fmtHold(c.hold_s)}</td></tr>`;
+ const f=d.friction;
+ document.getElementById('fric').innerHTML=
+   `<div class=card style="border-color:#f38ba8"><div class="v neg">${n(f.total_sol)} SOL</div><div class=k>total friction ($${f.total_usd})</div></div>`+
+   card('tx fees',n(f.tx_fees_sol)+' SOL')+card('sandwich bots',n(f.sandwich_sol)+' SOL')+
+   card('migration haircut',n(f.haircut_sol)+' SOL')+card('fees on buys that never filled',n(f.failed_buy_fees_sol)+' SOL')+
+   card('reverted buys',f.reverted)+card('failed txs',f.failed+f.sell_fails)+
+   card('dropped txs',f.drops_retried+f.dropped_given_up)+card('sandwiched buys',f.sandwiched);
+ let rc='<tr><th>token</th><th>closed</th><th>exit</th><th>net %</th><th>pnl SOL</th><th>tx fees</th><th>sandwich</th><th>haircut</th><th>drops/fails</th><th>rug score</th><th>hold</th></tr>';
+ for(const c of d.recent)rc+=`<tr><td>${esc(c.symbol||'?')}</td><td>${fmtTime(c.ts)}</td><td>${esc(c.exit_reason||'?')}</td><td class=${sc(c.net_pct)}>${esc(c.net_pct)}</td><td class=${sc(c.pnl_sol)}>${esc(c.pnl_sol)}</td><td>${n(c.fees_sol,5)}</td><td>${n(c.mev_sol,5)}</td><td>${n(c.haircut_sol,5)}</td><td>${(+c.drops||0)}/${(+c.sell_fails||0)}</td><td>${c.rug_score==null?'—':esc(c.rug_score)}</td><td>${fmtHold(c.hold_s)}</td></tr>`;
  document.getElementById('recent').innerHTML=rc;
+ let fl='<tr><th>token</th><th>when</th><th>why</th><th>fee lost SOL</th></tr>';
+ for(const x of d.fails)fl+=`<tr><td>${esc(x.symbol||(x.mint||'').slice(0,8))}</td><td>${fmtTime(x.ts)}</td><td>${esc(x.reason)}</td><td>${n(x.fee_sol,5)}</td></tr>`;
+ document.getElementById('fails').innerHTML=fl;
+ let bl='<tr><th>token</th><th>when</th><th>score</th><th>why</th></tr>';
+ for(const b of d.blocked)bl+=`<tr><td>${esc(b.symbol||'?')}</td><td>${fmtTime(b.ts)}</td><td class=neg>${esc(b.rug_score)}/100</td><td style="text-align:left">${esc((b.rug_reasons||[]).join('; '))}</td></tr>`;
+ document.getElementById('blocked').innerHTML=bl;
 }
 tick();setInterval(tick,5000);
 </script></body></html>"""
