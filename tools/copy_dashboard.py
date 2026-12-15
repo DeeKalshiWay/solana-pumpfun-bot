@@ -203,6 +203,11 @@ def _migration(px: float):
     out["checked"] = len(cands)
     out["passed"] = sum(1 for c in cands if c.get("passed"))
     out["age_s"] = round(_t.time() - os.path.getmtime(mc.STATE_FILE), 1)
+    try:
+        from tools.migr_calibrate import calibrate
+        out["calibration"] = calibrate(mc.read_log())
+    except Exception:
+        out["calibration"] = None
     return out
 
 
@@ -369,6 +374,14 @@ function drawMigr(m){
   ` &middot; read at ${esc(c.decision_sol)} SOL &middot; before buys below ${esc(c.pre_max_sol)} SOL &middot; after waits ${esc(c.post_wait_s)}s`+
   ` &middot; exits TP ${esc(c.tp_pct)}% / SL ${esc(c.sl_pct)}% / ${esc(c.max_hold_min)}m &middot; size ${esc(c.size_pct)}%</div>`+
   `<div style="color:#6c7086">Coins checked ${+m.checked||0}, passed ${+m.passed||0} &middot; same coin traded both ways: ${+h.coins||0} (before better ${+h.pre_better||0}, after better ${+h.post_better||0})</div>`;
+ const cb=m.calibration;
+ if(cb){
+  let cl=`<div style="color:#6c7086">Calibration: ${+cb.coins||0} coins watched through migration (winners ${+cb.wins||0}, losers ${+cb.losses||0}, flat ${+cb.flat||0})`;
+  const ready=(cb.signals||[]).filter(s=>s.ready);
+  if(!ready.length)cl+=` &middot; suggested filters appear at ${+cb.min_each||0} winners and ${+cb.min_each||0} losers`;
+  for(const s of ready)cl+=` &middot; ${esc(s.label)} ${s.kind==='min'?'&ge;':'&le;'} ${esc(s.threshold)} (keeps ${esc(s.keeps_win_pct)}% of winners, cuts ${esc(s.cuts_loss_pct)}% of losers)`;
+  html+=cl+'</div>';
+ }
  let rc='<table><tr><th>token</th><th>side</th><th>closed</th><th>exit</th><th>net %</th><th>pnl SOL</th><th>fees paid</th><th>holders</th><th>top1 %</th><th>top10 %</th><th>hold</th></tr>';
  for(const r of (m.recent||[]))rc+=`<tr><td>${esc(r.symbol)}</td><td>${r.strategy==='pre'?'before':'after'}</td><td>${fmtTime(r.ts)}</td><td>${esc(r.exit_reason)}</td><td class=${sc(r.net_pct)}>${esc(r.net_pct)}</td><td class=${sc(r.pnl_sol)}>${esc(r.pnl_sol)}</td><td>${esc(r.fees_sol_paid??'')}</td><td>${esc(r.holders??'')}</td><td>${esc(r.top1_pct??'')}</td><td>${esc(r.top10_pct??'')}</td><td>${fmtHold(r.hold_s)}</td></tr>`;
  el.innerHTML=html+rc+'</table>';

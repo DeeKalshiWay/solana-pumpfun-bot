@@ -13,6 +13,17 @@ Three signals, all from free sources:
 
 Every threshold reads from .env (MIGR_*), so the dashboard and the logs show the
 exact values each trade was filtered with.
+
+Where the defaults come from (Nansen sample, Dec 15 2026, SOL at $55):
+- MIGR_MIN_FEES_SOL=8: coins that migrated had about $45k-$90k traded on the curve
+  before migrating (PUNCH, ROBLOXPAD, RUNE), which at 1.25% is about 10-20 SOL of
+  fees. 8 SOL sits just under the lowest of those, so it only drops coins thinner
+  than any migrated coin in the sample. The old 2 SOL let everything through.
+- MIGR_MIN_HOLDERS=100, MIGR_MAX_TOP1_PCT=10, MIGR_MAX_TOP10_PCT=35: loose guards
+  only. Nansen gives today's holders, not the count at migration, so it can't say
+  where winners were at decision time. These drop only the extreme cases; replace
+  them with `python -m tools.migration_compare calibrate` once the paper test has
+  watched enough coins (tools/migr_calibrate.py).
 """
 
 from __future__ import annotations
@@ -40,11 +51,11 @@ def _f(name: str, default: float) -> float:
 class Filters:
     """Starting thresholds. Change any of them in .env; the run logs what it used."""
 
-    min_fees_sol: float = field(default_factory=lambda: _f("MIGR_MIN_FEES_SOL", 2.0))
+    min_fees_sol: float = field(default_factory=lambda: _f("MIGR_MIN_FEES_SOL", 8.0))
     fee_rate_pct: float = field(default_factory=lambda: _f("MIGR_FEE_RATE_PCT", 1.25))
-    min_holders: float = field(default_factory=lambda: _f("MIGR_MIN_HOLDERS", 250))
-    max_top1_pct: float = field(default_factory=lambda: _f("MIGR_MAX_TOP1_PCT", 5.0))
-    max_top10_pct: float = field(default_factory=lambda: _f("MIGR_MAX_TOP10_PCT", 25.0))
+    min_holders: float = field(default_factory=lambda: _f("MIGR_MIN_HOLDERS", 100))
+    max_top1_pct: float = field(default_factory=lambda: _f("MIGR_MAX_TOP1_PCT", 10.0))
+    max_top10_pct: float = field(default_factory=lambda: _f("MIGR_MAX_TOP10_PCT", 35.0))
     # what to do when a signal can't be read (no Helius key, API down): skip or allow
     unknown: str = field(default_factory=lambda: os.getenv("MIGR_UNKNOWN", "skip").lower())
 

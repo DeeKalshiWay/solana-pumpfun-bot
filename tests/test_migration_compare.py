@@ -302,3 +302,54 @@ def test_dashboard_section_reads_state_and_log(tmp_path: Any, monkeypatch: Any) 
     m = dash._migration(100.0)
     assert m["post"]["trades"] == 2 and m["checked"] == 1 and m["passed"] == 1
     assert "Not enough trades" in m["verdict"] and len(m["recent"]) == 2
+
+
+# ---------------- calibration ----------------
+def test_outcome_logged_for_coin_that_failed_the_filter() -> None:
+    core, state, log = _core(outcome_min=30)
+    core.on_candidate(MINT, "BAD", {**GOOD, "holders": 10}, 77, 0)
+    core.on_migrated(MINT, 10)
+    assert core.wants_pool_price(MINT, 20)
+    core.on_market(MINT, "BAD", _pool(4e-7), 20)          # first PumpSwap price
+    core.on_market(MINT, "BAD", _pool(2.9e-7), 100)       # -27.5%: stop level first
+    core.on_market(MINT, "BAD", _pool(6e-7), 300)         # later +50% doesn't change it
+    core.on_market(MINT, "BAD", _pool(5e-7), 20 + 1800)   # window over
+    out = [e for e in log if e["event"] == "outcome"]
+    assert len(out) == 1
+    assert out[0]["result"] == "loss" and out[0]["passed"] is False
+    assert out[0]["max_gain_pct"] == 50.0 and out[0]["max_drop_pct"] == -27.5
+    assert not core.wants_pool_price(MINT, 1900)
+
+
+def test_calibrate_suggests_thresholds_from_winners() -> None:
+    from tools.migr_calibrate import calibrate, format_report
+    ev: list[dict[str, Any]] = []
+    for i in range(12):   # winners: more fees, more holders, less concentrated
+        ev.append({"event": "filter", "mint": f"w{i}", "fees_sol_paid": 10 + i,
+                   "holders": 200 + 10 * i, "top1_pct": 3 + 0.1 * i, "top10_pct": 20 + i})
+        ev.append({"event": "outcome", "mint": f"w{i}", "result": "win"})
+    for i in range(12):   # losers
+        ev.append({"event": "filter", "mint": f"l{i}", "fees_sol_paid": 2 + i * 0.5,
+                   "holders": 60 + 10 * i, "top1_pct": 9 + i, "top10_pct": 40 + i})
+        ev.append({"event": "outcome", "mint": f"l{i}", "result": "loss"})
+    ev.append({"event": "outcome", "mint": "nofilter", "result": "win"})  # ignored
+    c = calibrate(ev)
+    assert (c["coins"], c["wins"], c["losses"]) == (24, 12, 12)
+    fees = next(s for s in c["signals"] if s["env"] == "MIGR_MIN_FEES_SOL")
+    assert fees["ready"] and fees["threshold"] == 12.0
+    assert fees["keeps_win_pct"] >= 80 and fees["cuts_loss_pct"] == 100
+    top10 = next(s for s in c["signals"] if s["env"] == "MIGR_MAX_TOP10_PCT")
+    assert top10["threshold"] == 29.0 and top10["cuts_loss_pct"] == 100
+    assert "MIGR_MIN_HOLDERS=" in format_report(c)
+
+
+def test_calibrate_waits_for_enough_coins() -> None:
+    from tools.migr_calibrate import calibrate, format_report
+    ev: list[dict[str, Any]] = [
+        {"event": "filter", "mint": "a", "fees_sol_paid": 9, "holders": 150,
+         "top1_pct": 4, "top10_pct": 22},
+        {"event": "outcome", "mint": "a", "result": "win"},
+    ]
+    c = calibrate(ev)
+    assert not any(s["ready"] for s in c["signals"])
+    assert "Need at least 10 winners" in format_report(c)

@@ -26,6 +26,7 @@ the gap.
 
 Run:     python -m tools.migration_compare
 Report:  python -m tools.migration_compare report
+Calibrate the filters from coins it watched:  python -m tools.migration_compare calibrate
 Kill:    create logs/KILL_MIGRATION
 Dashboard: python -m tools.copy_dashboard  ->  http://localhost:8770 (section
 "Before vs after migration").
@@ -101,6 +102,8 @@ class Cfg:
         self.max_drop_retries = int(_f("MIGR_MAX_DROP_RETRIES", 3))
         self.feed_lost_s = _f("MIGR_FEED_LOST_S", 600)
         self.min_trades = int(_f("MIGR_MIN_TRADES", 20))       # per side before a verdict
+        # every checked coin: watch PumpSwap this long after migration (calibration)
+        self.outcome_min = _f("MIGR_OUTCOME_MIN", 30)
 
     def as_dict(self) -> dict[str, Any]:
         return dict(vars(self))
@@ -155,6 +158,7 @@ class Compare:
         self._log = log_fn
         self.s.setdefault("candidates", {})
         self.s.setdefault("migrated", {})
+        self.s.setdefault("outcomes", {})
 
     # ---------------- helpers ----------------
     def book(self, strat: str) -> dict[str, Any]:
@@ -212,7 +216,42 @@ class Compare:
                     o["venue"] = "pool"  # the sell goes to PumpSwap instead
 
     # ---------------- every price update ----------------
+    def _track_outcome(self, mint: str, symbol: str, m: dict[str, Any], now: float) -> None:
+        """What every checked coin did after migration, passed or not (for calibrate)."""
+        cand = self.s["candidates"].get(mint)
+        if m["venue"] != "pool" or not cand or mint not in self.s["migrated"]:
+            return
+        outs = self.s["outcomes"]
+        o = outs.get(mint)
+        px = m["px"]
+        if o is None:
+            outs[mint] = {"symbol": symbol, "px0": px, "t0": now, "hi": px, "lo": px,
+                          "first": None, "done": False}
+            if len(outs) > 600:
+                for k in sorted(outs, key=lambda k: outs[k]["t0"])[:100]:
+                    del outs[k]
+            return
+        if o["done"] or o["px0"] <= 0:
+            return
+        o["hi"], o["lo"] = max(o["hi"], px), min(o["lo"], px)
+        gain = (px / o["px0"] - 1) * 100
+        if o["first"] is None:
+            if gain >= self.cfg.tp_pct:
+                o["first"] = "tp"
+            elif gain <= -self.cfg.sl_pct:
+                o["first"] = "sl"
+        if now - o["t0"] >= self.cfg.outcome_min * 60:
+            o["done"] = True
+            result = {"tp": "win", "sl": "loss"}.get(o["first"] or "", "flat")
+            self._ev({"event": "outcome", "mint": mint, "symbol": symbol,
+                      "passed": cand["passed"], "result": result,
+                      "max_gain_pct": round((o["hi"] / o["px0"] - 1) * 100, 1),
+                      "max_drop_pct": round((o["lo"] / o["px0"] - 1) * 100, 1),
+                      "end_pct": round(gain, 1),
+                      "minutes": round((now - o["t0"]) / 60, 1)}, now)
+
     def on_market(self, mint: str, symbol: str, m: dict[str, Any], now: float) -> None:
+        self._track_outcome(mint, symbol, m, now)
         for strat in STRATS:
             b = self.book(strat)
             if mint in b["pending"] and b["pending"][mint]["venue"] == m["venue"]:
@@ -394,6 +433,10 @@ class Compare:
             return True
         cand = self.s["candidates"].get(mint)
         t_mig = self.s["migrated"].get(mint)
+        o = self.s["outcomes"].get(mint)
+        if (cand and t_mig is not None and not (o and o["done"])
+                and now - t_mig <= self.cfg.outcome_min * 60 + 300):
+            return True
         return bool(cand and cand["passed"] and t_mig is not None
                     and mint not in self.book("post")["traded"]
                     and now - t_mig <= self.cfg.post_window_s + 60)
@@ -718,9 +761,17 @@ def print_report() -> None:
     print(f"\n{c['verdict']}")
 
 
+def print_calibration() -> None:
+    from tools.migr_calibrate import calibrate, format_report
+    print(format_report(calibrate(read_log())))
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "report":
         print_report()
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "calibrate":
+        print_calibration()
         return
     asyncio.run(Runner().run())
 
