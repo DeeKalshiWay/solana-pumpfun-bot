@@ -94,9 +94,27 @@ def top10_pct(holders: list[tuple[str, float]], supply: float = 1_000_000_000) -
     return 100 * sum(a for _, a in holders[:10]) / supply if supply else 0.0
 
 
-async def launch_slot_buyers(rpc: Any, mint: str, creator: str, max_tx: int = 25) -> list[str]:
+async def mint_history(rpc: Any, mint: str, pages: int = 3) -> tuple[list[dict[str, Any]], bool]:
+    """The mint's signatures, newest first, and whether we reached its first one.
+
+    Busy coins have thousands of transactions; we page back at most `pages` x 1000.
+    """
+    sigs: list[dict[str, Any]] = []
+    before = None
+    for _ in range(pages):
+        page = await rpc.signatures(mint, limit=1000, before=before)
+        sigs += page
+        if len(page) < 1000:
+            return sigs, True
+        before = page[-1].get("signature")
+    return sigs, False
+
+
+async def launch_slot_buyers(rpc: Any, mint: str, creator: str, max_tx: int = 25,
+                             sigs: list[dict[str, Any]] | None = None) -> list[str]:
     """Wallets other than the creator that bought in the token's first slot."""
-    sigs = await rpc.signatures(mint, limit=1000)
+    if sigs is None:
+        sigs, _ = await mint_history(rpc, mint, pages=1)
     if not sigs:
         return []
     # The RPC lists newest first, also inside a slot: flip it so the creator's
@@ -118,7 +136,8 @@ async def launch_slot_buyers(rpc: Any, mint: str, creator: str, max_tx: int = 25
 
 
 async def rug_check(
-    rpc: Any, mint: str, creator: str, initial_buy: float, settings: Any, ruggers: set[str]
+    rpc: Any, mint: str, creator: str, initial_buy: float, settings: Any, ruggers: set[str],
+    history: tuple[list[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """Run every flag. Returns {"flags": [...], plus the numbers behind them}."""
     flags: list[str] = []
@@ -139,12 +158,15 @@ async def rug_check(
             flags.append(f"top 10 holders own {pct:.0f}%")
         if creator and creator in {o for o, _ in holders[:10]}:
             flags.append("creator is still a top-10 holder")
-    linked = await launch_slot_buyers(rpc, mint, creator)
-    out["launch_slot_buyers"] = len(linked)
-    out["linked_wallets"] = linked
-    if len(linked) >= settings.linked_min_wallets:
-        flags.append(f"{len(linked)} wallets bought in the launch slot (bundle)")
-        top = {o for o, _ in holders[:10]}
-        out["linked_in_top10"] = len(top & set(linked))
+    sigs, complete = history if history is not None else await mint_history(rpc, mint)
+    out["history_complete"] = complete
+    if complete:  # without the first transaction we can't tell who bought in the launch slot
+        linked = await launch_slot_buyers(rpc, mint, creator, sigs=sigs)
+        out["launch_slot_buyers"] = len(linked)
+        out["linked_wallets"] = linked
+        if len(linked) >= settings.linked_min_wallets:
+            flags.append(f"{len(linked)} wallets bought in the launch slot (bundle)")
+            top = {o for o, _ in holders[:10]}
+            out["linked_in_top10"] = len(top & set(linked))
     out["flags"] = flags
     return out

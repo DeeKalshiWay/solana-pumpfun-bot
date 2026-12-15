@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from watcher.parse import PUMP_SUPPLY, parse_trade, signer
-from watcher.rugs import rug_check
+from watcher.rugs import mint_history, rug_check
 
 # Points per signal. The total is capped at 100.
 WEIGHTS: dict[str, int] = {
@@ -212,7 +212,15 @@ async def full_score(rpc: Any, mint: str, creator: str, initial_buy: float, sett
     create = create or {"mint": mint, "traderPublicKey": creator, "initialBuy": initial_buy}
     sig = dict(base) if base else quick_signals(create, history, ruggers)
     sig["known_rugger"] = bool(creator and creator in ruggers)
-    rug = await rug_check(rpc, mint, creator, initial_buy, settings, ruggers)
+    hist = await mint_history(rpc, mint)
+    if (initial_buy <= 0 or not creator) and hist[1]:
+        # Coins found mid-curve: read the creator and dev buy from the first transaction.
+        found_creator, found_buy = await find_launch(rpc, mint, hist[0])
+        creator = creator or found_creator
+        if found_creator == creator and found_buy > 0:
+            initial_buy = found_buy
+            sig["dev_bag_pct"] = round(100 * initial_buy / PUMP_SUPPLY, 2)
+    rug = await rug_check(rpc, mint, creator, initial_buy, settings, ruggers, history=hist)
     if "dev_sold_pct" in rug:
         sig["dev_sold_frac"] = rug["dev_sold_pct"] / 100
     for k in ("top10_pct", "launch_slot_buyers", "linked_in_top10"):
@@ -227,16 +235,13 @@ async def full_score(rpc: Any, mint: str, creator: str, initial_buy: float, sett
     return score_signals(sig, settings), rug
 
 
-async def find_launch(rpc: Any, mint: str) -> tuple[str, float]:
+async def find_launch(rpc: Any, mint: str,
+                      sigs: list[dict[str, Any]] | None = None) -> tuple[str, float]:
     """(creator, dev's launch buy in tokens) from the mint's first transaction."""
-    sigs: list[dict[str, Any]] = []
-    before = None
-    for _ in range(3):  # busy coins have more than 1000 transactions; page back a little
-        page = await rpc.signatures(mint, limit=1000, before=before)
-        sigs += page
-        if len(page) < 1000:
-            break
-        before = page[-1]["signature"]
+    if sigs is None:
+        sigs, complete = await mint_history(rpc, mint)
+        if not complete:
+            return "", 0.0
     sigs = [s for s in sigs if not s.get("err")]
     if not sigs:
         return "", 0.0

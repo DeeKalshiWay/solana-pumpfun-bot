@@ -65,8 +65,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 import websockets
 
+try:  # .env settings (GRAD_SEED_USD, HELIUS_API_KEY, ...) before the constants below
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 from tools.edge_brain import EdgeBrain
 from tools.grad_alerts import GradAlerts
+from tools.grad_friction import FrictionModel, sol_usd_price
 from tools.grad_tail import TailHolder
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -240,7 +248,10 @@ SELL_ORPHAN_S = 30.0             # a submitted sell should fill at the next
                                  # against last-known curve state rather than
                                  # hold an unbounded position. See the
                                  # orphaned-sell backstop in manage_loop.
-SEED_SOL = 5.0                   # operator-set 2026-07-04: clean 5 SOL book
+SEED_SOL = 5.0                   # old default; the book now starts from SEED_USD
+SEED_USD = float(os.getenv("GRAD_SEED_USD", "500"))  # 2026-12-14: $500 paper book,
+                                 # converted to SOL at the spot price when the book starts
+MAX_DROP_RETRIES = 3             # a dropped tx is resent at the next poll this many times
 
 PUMPPORTAL_WS = "wss://pumpportal.fun/api/data"
 COINS_URL = ("https://frontend-api-v3.pump.fun/coins"
@@ -349,15 +360,31 @@ class Tracker:
         return count, biggest / total
 
 
+def _new_book(now: float | None = None) -> dict:
+    """A fresh paper book worth SEED_USD, converted to SOL at today's price."""
+    px = sol_usd_price()
+    if not px:
+        raise SystemExit("Couldn't get the SOL price to size the paper book. "
+                         "Add SOL_USD=<price> to .env and start again.")
+    return {"seed_sol": round(SEED_USD / px, 4), "seed_usd": SEED_USD,
+            "sol_usd_at_start": px, "book_start": now or time.time(),
+            "realized_sol": 0.0, "fees_sol": 0.0, "mev_sol": 0.0}
+
+
 def _load_state() -> dict:
     if os.path.exists(STATE_FILE):
         try:
-            return json.load(open(STATE_FILE))
+            s = json.load(open(STATE_FILE))
+            if s.get("account", {}).get("seed_usd") == SEED_USD:
+                return s
+            # An older book (the 5 SOL one, or another seed): keep it aside, start fresh
+            old = STATE_FILE.replace(".json", time.strftime("-before-%Y%m%d-%H%M.json"))
+            os.replace(STATE_FILE, old)
+            print(f"[GRAD] new ${SEED_USD:.0f} paper book; old state kept at {old}",
+                  flush=True)
         except Exception:
             pass
-    return {"positions": {},
-            "account": {"seed_sol": SEED_SOL, "realized_sol": 0.0},
-            "recent_stops": {}}
+    return {"positions": {}, "account": _new_book(), "recent_stops": {}}
 
 
 def _save_state(s: dict):
@@ -419,6 +446,16 @@ class GraduationSniper:
         self.entry_real_sol = ENTRY_REAL_SOL
         self.velocity_floor = VELOCITY_FLOOR_SOL
         self.alerts = GradAlerts()
+        self.friction = FrictionModel()
+        from tools.grad_rug import RugGate
+        self.rug_gate: RugGate | None = RugGate()
+
+    @property
+    def seed_sol(self) -> float:
+        return float(self.state["account"].get("seed_sol", SEED_SOL))
+
+    def balance_sol(self) -> float:
+        return self.seed_sol + self.state["account"].get("realized_sol", 0.0)
 
     # ---------------- HTTP helpers (run in executor) ----------------
     def _get_json(self, url: str):
@@ -729,6 +766,8 @@ class GraduationSniper:
                 print(f"[GRAD] SKIP {t.symbol} — single-buyer push "
                       f"(max_share={max_share:.0%})", flush=True)
             return
+        if not self._rug_ok(t, rs):
+            return
         brain_feats = {
             "velocity_5m": vel, "max_share": max_share, "steps": steps,
             "entry_real_sol": rs, "hour_utc": hour,
@@ -759,49 +798,117 @@ class GraduationSniper:
             "dump_recovered": t.dump_recovered,
         }
 
+    def _rug_ok(self, t: Tracker, rs: float) -> bool:
+        """Rug gate: skip coins the rug catcher scores HIGH. False while the check runs."""
+        gate = getattr(self, "rug_gate", None)
+        if gate is None:
+            return True
+        v = gate.verdict(t.mint, t.creator)
+        if v is None:
+            return False  # score still coming; decide at the next poll
+        t.rug = v  # type: ignore[attr-defined]
+        if v.get("band") != "high":
+            return True
+        if t.rejected_reason != "rug":
+            t.rejected_reason = "rug"
+            why = "; ".join(v.get("reasons") or [])
+            _log({"event": "skip", "mint": t.mint, "symbol": t.symbol,
+                  "reason": f"rug {v.get('score')}/100: {why}",
+                  "rug_score": v.get("score"), "rug_reasons": v.get("reasons"),
+                  "real_sol": round(rs, 2)})
+            print(f"[GRAD] SKIP {t.symbol} — rug risk {v.get('score')}/100: {why}",
+                  flush=True)
+        return False
+
     # ---------------- friction-model execution ----------------
-    def _charge_fee(self):
+    def _fric(self) -> FrictionModel:
+        f = getattr(self, "friction", None)
+        if f is None:
+            f = self.friction = FrictionModel(enabled=False)
+        return f
+
+    def _charge_fee(self, fee: float | None = None) -> float:
+        """Book one submitted tx's fee (spikes included) and return it."""
+        if fee is None:
+            fee = self._fric().fee()
         acct = self.state["account"]
-        acct["fees_sol"] = round(acct.get("fees_sol", 0.0) + TX_FEE_SOL, 6)
+        acct["fees_sol"] = round(acct.get("fees_sol", 0.0) + fee, 6)
+        return fee
+
+    def _lose_fee(self, fee: float):
+        acct = self.state["account"]
+        acct["realized_sol"] = round(acct.get("realized_sol", 0.0) - fee, 6)
 
     def _execute_pending(self, t: Tracker):
         """Fill the order submitted at the previous poll against the curve
         state observed NOW — the tx was in flight while the curve moved."""
         order = self.pending.pop(t.mint, None)
-        if not order or order["type"] != "buy":
-            if order:  # pending sell — route through close at current state
-                self._close(t.mint, order["reason"], order["haircut"])
+        if not order:
             return
-        self._charge_fee()  # submitted txs pay the fee, filled or reverted
+        fr = self._fric()
+        outcome = fr.outcome()
+        if order["type"] != "buy":
+            self._execute_sell(t.mint, order, outcome)
+            return
+        if outcome == "dropped":
+            # Never landed: no fee. Resend at the next poll (new price, same bound).
+            order["drops"] = order.get("drops", 0) + 1
+            if order["drops"] <= MAX_DROP_RETRIES:
+                self.pending[t.mint] = order
+            else:
+                _log({"event": "entry_fail", "mint": t.mint, "symbol": t.symbol,
+                      "reason": "tx_dropped", "drops": order["drops"],
+                      "fee_sol": 0.0, "real_sol": round(t.real_sol, 2)})
+            return
+        fee = self._charge_fee()  # submitted txs pay the fee, filled or reverted
         if len(self.state["positions"]) >= MAX_CONCURRENT:
-            return  # slot got taken while in flight; fee already paid
+            self._lose_fee(fee)   # slot got taken while in flight
+            _save_state(self.state)
+            _log({"event": "entry_fail", "mint": t.mint, "symbol": t.symbol,
+                  "reason": "slot_taken", "fee_sol": round(fee, 6)})
+            return
+        if outcome == "failed":
+            self._lose_fee(fee)
+            _save_state(self.state)
+            _log({"event": "entry_fail", "mint": t.mint, "symbol": t.symbol,
+                  "reason": "tx_failed", "fee_sol": round(fee, 6),
+                  "drops": order.get("drops", 0),
+                  "real_sol": round(t.real_sol, 2)})
+            print(f"[GRAD] FAILED {t.symbol} buy — tx errored (fee {fee:.5f} SOL)",
+                  flush=True)
+            return
         price_now = t.v_sol / t.v_tok
         moved_pct = (price_now / order["decision_price"] - 1.0) * 100.0
         if moved_pct > ENTRY_SLIPPAGE_BOUND_PCT:
-            acct = self.state["account"]
-            acct["realized_sol"] = round(
-                acct.get("realized_sol", 0.0) - TX_FEE_SOL, 6)
+            self._lose_fee(fee)
             _save_state(self.state)
             _log({"event": "entry_fail", "mint": t.mint, "symbol": t.symbol,
                   "reason": "tx_revert_slippage",
                   "moved_pct": round(moved_pct, 2),
-                  "fee_sol": TX_FEE_SOL,
+                  "fee_sol": round(fee, 6), "drops": order.get("drops", 0),
                   "real_sol": round(t.real_sol, 2)})
             print(f"[GRAD] REVERT {t.symbol} buy — price moved "
-                  f"{moved_pct:+.1f}% in flight (fee {TX_FEE_SOL} SOL)",
+                  f"{moved_pct:+.1f}% in flight (fee {fee:.5f} SOL)",
                   flush=True)
             return
+        # Sandwich bot: front-runs us, but only as far as our slippage bound allows.
+        mev_pct = min(fr.sandwich_pct(ENTRY_SLIPPAGE_BOUND_PCT),
+                      max(0.0, ENTRY_SLIPPAGE_BOUND_PCT - moved_pct))
         rs = t.real_sol
         land_delay = time.time() - order["decision_ts"]
-        tokens = buy_on_curve(t.v_sol, t.v_tok, SIZE_SOL)
+        tokens = buy_on_curve(t.v_sol, t.v_tok, SIZE_SOL) / (1.0 + mev_pct / 100.0)
+        mev_sol = SIZE_SOL * mev_pct / (100.0 + mev_pct)
+        rug = getattr(t, "rug", None) or {}
         self.state["positions"][t.mint] = {
             "symbol": t.symbol, "creator": t.creator, "entry_ts": time.time(),
             "entry_v_sol": t.v_sol, "entry_real_sol": rs,
             "size_sol": SIZE_SOL, "tokens": tokens,
-            "fees_sol": TX_FEE_SOL,
+            "fees_sol": fee, "mev_sol": mev_sol,
+            "drops": order.get("drops", 0), "sell_fails": 0,
             "entry_velocity": order["velocity"],
             "entry_buyers": order["buyers"],
             "entry_max_share": order["max_share"],
+            "rug_score": rug.get("score"), "rug_band": rug.get("band"),
         }
         _save_state(self.state)
         _log({"event": "open", "mint": t.mint, "symbol": t.symbol,
@@ -810,6 +917,9 @@ class GraduationSniper:
               "quote_real_sol": order["decision_real_sol"],
               "land_delay_s": round(land_delay, 1),
               "moved_in_flight_pct": round(moved_pct, 2),
+              "fee_sol": round(fee, 6), "mev_pct": round(mev_pct, 2),
+              "mev_sol": round(mev_sol, 6), "drops": order.get("drops", 0),
+              "rug_score": rug.get("score"), "rug_band": rug.get("band"),
               "velocity_5m": round(order["velocity"], 2),
               "buyers": order["buyers"], "max_share": order["max_share"],
               "max_dump_sol": order.get("max_dump_sol"),
@@ -819,9 +929,30 @@ class GraduationSniper:
               "fill": "honest_curve_delayed"})
         print(f"[GRAD] OPEN {t.symbol} ({t.mint[:8]}) at real_sol={rs:.2f} "
               f"(quoted {order['decision_real_sol']:.2f}, "
-              f"{moved_pct:+.1f}% in flight) size={SIZE_SOL} SOL", flush=True)
+              f"{moved_pct:+.1f}% in flight, sandwich {mev_pct:.1f}%) "
+              f"size={SIZE_SOL} SOL", flush=True)
         self.alerts.on_open(t.symbol, t.mint, rs, SIZE_SOL,
                             order["velocity"], EXIT_REAL_SOL - rs)
+
+    def _execute_sell(self, mint: str, order: dict, outcome: str):
+        """A pending sell reaches the chain: it lands, gets dropped, or fails."""
+        pos = self.state["positions"].get(mint)
+        if not pos:
+            return
+        if outcome == "dropped":
+            pos["drops"] = pos.get("drops", 0) + 1
+            self.pending[mint] = order  # resend next poll; the orphan backstop caps it
+            return
+        if outcome == "failed":
+            fee = self._charge_fee()
+            pos["fees_sol"] = pos.get("fees_sol", 0.0) + fee
+            pos["sell_fails"] = pos.get("sell_fails", 0) + 1
+            self.pending[mint] = order
+            _save_state(self.state)
+            print(f"[GRAD] FAILED {pos['symbol']} sell — tx errored, retrying "
+                  f"(fee {fee:.5f} SOL)", flush=True)
+            return
+        self._close(mint, order["reason"], order["haircut"])
 
     def _place_sell(self, mint: str, reason: str, haircut_pct: float):
         """Submit a sell — it lands at the next poll's curve state. If the
@@ -846,8 +977,14 @@ class GraduationSniper:
         else:
             gross = pos["size_sol"]
         net = gross * (1.0 - haircut_pct / 100.0)
-        self._charge_fee()  # the sell tx itself
-        fees = pos.get("fees_sol", 0.0) + TX_FEE_SOL
+        exit_fee = self._charge_fee()  # the sell tx itself
+        fees = pos.get("fees_sol", 0.0) + exit_fee
+        exit_mev_pct = self._fric().sandwich_pct(ENTRY_SLIPPAGE_BOUND_PCT)
+        exit_mev_sol = net * exit_mev_pct / 100.0
+        net -= exit_mev_sol
+        mev_sol = pos.get("mev_sol", 0.0) + exit_mev_sol
+        acct = self.state["account"]
+        acct["mev_sol"] = round(acct.get("mev_sol", 0.0) + mev_sol, 6)
         pnl = max(-(pos["size_sol"] + fees), net - pos["size_sol"] - fees)
         net_pct = pnl / pos["size_sol"] * 100.0
         self.state["account"]["realized_sol"] = round(
@@ -864,8 +1001,13 @@ class GraduationSniper:
               "pnl_sol": round(pnl, 5), "net_pct": round(net_pct, 2),
               "exit_reason": reason, "hold_s": round(hold, 0),
               "exit_real_sol": round(v_sol - VIRTUAL_SOL_INIT, 2),
-              "haircut_pct": haircut_pct, "fees_sol": round(fees, 5)})
-        bal = SEED_SOL + self.state["account"]["realized_sol"]
+              "haircut_pct": haircut_pct, "fees_sol": round(fees, 6),
+              "mev_sol": round(mev_sol, 6),
+              "haircut_sol": round(gross * haircut_pct / 100.0, 6),
+              "friction_sol": round(fees + mev_sol + gross * haircut_pct / 100.0, 6),
+              "drops": pos.get("drops", 0), "sell_fails": pos.get("sell_fails", 0),
+              "rug_score": pos.get("rug_score"), "rug_band": pos.get("rug_band")})
+        bal = self.balance_sol()
         print(f"[GRAD] CLOSE {pos['symbol']} {reason} pnl={pnl:+.4f} SOL "
               f"({net_pct:+.1f}%) hold={hold:.0f}s | balance={bal:.3f} SOL",
               flush=True)
@@ -899,13 +1041,11 @@ class GraduationSniper:
         order = self.pending.pop(mint, None)
         if order and order["type"] == "buy":
             # buy tx landed after graduation -> reverted, fee still paid
-            self._charge_fee()
-            acct = self.state["account"]
-            acct["realized_sol"] = round(
-                acct.get("realized_sol", 0.0) - TX_FEE_SOL, 6)
+            fee = self._charge_fee()
+            self._lose_fee(fee)
             _save_state(self.state)
             _log({"event": "entry_fail", "mint": mint,
-                  "reason": "tx_revert_migrated", "fee_sol": TX_FEE_SOL})
+                  "reason": "tx_revert_migrated", "fee_sol": round(fee, 6)})
         if mint in self.state["positions"]:
             # covers open positions AND in-flight sells that lost the race
             self._close(mint, "migration", MIGRATION_HAIRCUT_PCT)
@@ -950,7 +1090,7 @@ class GraduationSniper:
                     self._close(mint, "kill_switch", STALL_HAIRCUT_PCT)
                 _save_state(self.state)
                 self.alerts.on_kill(
-                    SEED_SOL + self.state["account"].get("realized_sol", 0.0))
+                    self.balance_sol())
                 raise SystemExit(0)
             for mint in list(self.state["positions"].keys()):
                 pos = self.state["positions"][mint]
@@ -1014,8 +1154,7 @@ class GraduationSniper:
             try:
                 snap = {
                     "ts": now,
-                    "balance_sol": round(SEED_SOL + self.state["account"]
-                                         .get("realized_sol", 0.0), 4),
+                    "balance_sol": round(self.balance_sol(), 4),
                     "entry_real_sol": self.entry_real_sol,
                     "exit_real_sol": EXIT_REAL_SOL,
                     "open_positions": len(self.state["positions"]),
@@ -1043,9 +1182,8 @@ class GraduationSniper:
                 self.alerts.check_dead_man(tracked=len(self.trackers), now=now)
                 self.alerts.maybe_digest(
                     now=now,
-                    balance=SEED_SOL + self.state["account"].get(
-                        "realized_sol", 0.0),
-                    seed=SEED_SOL, closes_fn=_read_closes,
+                    balance=self.balance_sol(),
+                    seed=self.seed_sol, closes_fn=_read_closes,
                     shadow_rate_fn=self._shadow_rate_str,
                     tail_sol=self.state.get("tail", {}).get(
                         "realized_sol", 0.0),
@@ -1054,7 +1192,7 @@ class GraduationSniper:
                 print(f"[GRAD] alert error: {type(e).__name__}: {str(e)[:80]}",
                       flush=True)
             if now - last_heartbeat > 60:
-                bal = SEED_SOL + self.state["account"].get("realized_sol", 0.0)
+                bal = self.balance_sol()
                 hot = sorted((t for t in self.trackers.values()),
                              key=lambda x: -x.real_sol)[:3]
                 hot_s = " ".join(f"{t.symbol}@{t.real_sol:.1f}" for t in hot)
@@ -1067,9 +1205,11 @@ class GraduationSniper:
             await asyncio.sleep(MANAGE_TICK_S)
 
     async def run(self):
-        bal = SEED_SOL + self.state["account"].get("realized_sol", 0.0)
+        bal = self.balance_sol()
         print(f"Graduation sniper v3 (SCALP-ONLY) | PAPER | "
-              f"seed {SEED_SOL:.3f} SOL (balance {bal:.3f}) | "
+              f"seed {self.seed_sol:.3f} SOL "
+              f"(${self.state['account'].get('seed_usd', 0):.0f}) "
+              f"(balance {bal:.3f}) | "
               f"scalp band [{self.entry_real_sol}, {ENTRY_MAX_REAL_SOL}) "
               f"-> exit {EXIT_REAL_SOL} (runway >={MIN_RUNWAY_SOL} SOL) | "
               f"vel>={self.velocity_floor}/5m | max_share<={ENTRY_MAX_SHARE_CAP} | "
@@ -1077,6 +1217,10 @@ class GraduationSniper:
               f"stall_stop={'on' if STALL_STOP_ENABLED else 'OFF'} "
               f"disaster={DISASTER_STOP_SOL} | kill: {KILL_FILE}",
               flush=True)
+        gate = getattr(self, "rug_gate", None)
+        print(f"[GRAD] friction: next-poll fills, 1% pump fee each way, curve impact, "
+              f"{self._fric().describe()} | rug gate: "
+              f"{gate.mode if gate else 'off'}", flush=True)
         self.alerts.on_start(balance=bal, entry_lo=self.entry_real_sol,
                              entry_hi=ENTRY_MAX_REAL_SOL,
                              exit_at=EXIT_REAL_SOL)

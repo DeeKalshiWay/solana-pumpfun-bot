@@ -189,6 +189,19 @@ are pre-realistic-friction-sim and superseded by the run above.
 alerts when several of them buy the same token, with rug flags on each alert. It never
 trades. See [watcher/README.md](watcher/README.md).
 
+## Graduation sniper paper book ($500, full friction)
+
+`python -m tools.graduation_sniper` paper-trades the pump.fun graduation scalp with a
+$500 book (`GRAD_SEED_USD`), turned into SOL at the price when the book starts. No wallet
+key is used and nothing is sent on chain. Every fill pays for: next-poll latency,
+pump.fun's 1% fee each way, its own curve impact, tx fees with priority-fee spikes,
+slippage reverts, dropped and failed txs, sandwich bots up to the 2% bound, and the
+migration haircut. Before each buy the rug catcher scores the coin and HIGH-risk coins
+are skipped (full score with a free `HELIUS_API_KEY`, known ruggers only without one).
+
+`python -m tools.copy_dashboard` serves http://localhost:8770: balance over time, every
+trade with its friction, friction totals, buys that never filled, and blocked coins.
+
 ## Quick start
 
 ### Docker (recommended)

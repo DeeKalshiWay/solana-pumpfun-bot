@@ -37,9 +37,14 @@ def _b(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _real(value: str) -> str:
+    """'' for unset values and .env.example placeholders like YOUR_HELIUS_KEY_HERE."""
+    return "" if not value or "YOUR_" in value else value
+
+
 def _rpc_url() -> str:
-    url = os.getenv("WATCHER_RPC_URL") or os.getenv("RPC_URL", "")
-    key = os.getenv("HELIUS_API_KEY", "")
+    url = _real(os.getenv("WATCHER_RPC_URL", "")) or _real(os.getenv("RPC_URL", ""))
+    key = _real(os.getenv("HELIUS_API_KEY", ""))
     if not url and key:
         url = f"https://mainnet.helius-rpc.com/?api-key={key}"
     return url or "https://api.mainnet-beta.solana.com"
