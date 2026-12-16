@@ -53,7 +53,9 @@ class Watcher:
 
     # ── Roster ────────────────────────────────────────────────────────────
     def roster(self) -> list[str]:
-        return sorted(self.store.by_status("qualified", "probation"))
+        # "mine" wallets are watched so their trades are logged, but proven() is False
+        # for them, so they never send a buy alert or count toward a cluster.
+        return sorted(self.store.by_status("qualified", "probation", "mine"))
 
     def proven(self, wallet: str) -> bool:
         return self.store.wallets.get(wallet, {}).get("status") == "qualified"

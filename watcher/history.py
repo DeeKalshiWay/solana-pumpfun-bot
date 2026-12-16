@@ -35,6 +35,9 @@ def rescore(store: Store, wallet: str, settings: Any) -> WalletScore:
     if w.get("status") == "rugger":
         return WalletScore(wallet, status="rugger")
     sc = score_wallet(wallet, store.trades(wallet), settings, w.get("status", ""))
+    if w.get("status") == "mine":
+        # Your own wallet: its stats are kept, but it never becomes a smart-money signal.
+        sc.status, sc.reasons = "mine", ["your own wallet: tracked, never a signal"]
     w.update(sc.to_dict())
     w["scored_at"] = int(time.time())
     return sc

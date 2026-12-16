@@ -78,7 +78,7 @@ class WalletScore:
     span_days: float = 0.0
     recent_win_rate: float = 0.0
     recent_pnl_sol: float = 0.0
-    status: str = "unproven"      # unproven | qualified | probation | dropped | rugger
+    status: str = "unproven"      # unproven | qualified | probation | dropped | rugger | mine
     reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
