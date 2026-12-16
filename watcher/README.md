@@ -51,6 +51,7 @@ No private key is needed. Leave `SOLANA_PRIVATE_KEY` empty for the watcher.
 ```
 python -m watcher run                 # start watching (leave it running)
 python -m watcher add WALLET [...]    # score wallets you already know
+python -m watcher mine WALLET [...]   # watch your own wallet; logged, never a signal
 python -m watcher discover MINT [...] # score early buyers of tokens that ran
 python -m watcher report              # roster, scores and paper results
 python -m watcher ruggers             # rebuild the rugger blacklist from alerts

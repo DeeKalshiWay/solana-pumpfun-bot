@@ -50,6 +50,10 @@ class Store:
     def wallet(self, addr: str) -> dict[str, Any]:
         return self.wallets.setdefault(addr, {"added": int(time.time()), "status": "unproven"})
 
+    def mark_mine(self, addr: str) -> None:
+        """Your own wallet: watched and scored, never counted as smart money."""
+        self.wallet(addr)["status"] = "mine"
+
     def by_status(self, *statuses: str) -> list[str]:
         return [w for w, d in self.wallets.items() if d.get("status") in statuses]
 

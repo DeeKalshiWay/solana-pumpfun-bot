@@ -314,3 +314,43 @@ def test_known_rugger_launch_and_graduation_feed(tmp_path: Path) -> None:
     assert w.discover_q.get_nowait() == "Grad111"
     w.on_pumpportal({"message": "Successfully subscribed"})
     assert w.discover_q.empty()
+
+
+# ── your own wallet ──────────────────────────────────────────────────────────
+def test_own_wallet_keeps_mine_status_after_rescore(tmp_path: Path) -> None:
+    from watcher.history import rescore
+
+    s = _settings(tmp_path)
+    st = Store(s.data_dir)
+    st.mark_mine(W)
+    st.add_trades(W, _history(6, 2))  # a record that would otherwise qualify
+    sc = rescore(st, W, s)
+    assert sc.status == "mine" and st.wallets[W]["status"] == "mine"
+    assert sc.closed == 8  # stats are still kept for the report
+    assert st.by_status("qualified") == []
+
+
+def test_own_wallet_is_watched_but_never_counts_toward_a_cluster(tmp_path: Path) -> None:
+    from watcher.live import Watcher
+
+    s = _settings(tmp_path, cluster_min_wallets=3, outcome_checks_min=(0,))
+    rpc = LiveRpc()
+    w = Watcher(s, rpc=rpc)
+    proven = ["Wallet0", "Wallet1"]
+    for i, wal in enumerate(proven):
+        w.store.wallet(wal)["status"] = "qualified"
+        rpc.txs[f"s{i}"] = _tx(wal, -0.5, 0, 1_000_000)
+    w.store.mark_mine("Mine")
+    rpc.txs["sm"] = _tx("Mine", -0.5, 0, 1_000_000)
+    assert "Mine" in w.roster() and not w.proven("Mine")
+
+    async def go() -> None:
+        for i, wal in enumerate(proven):
+            await w.handle_signature(wal, f"s{i}")
+        assert await w.handle_signature("Mine", "sm") is not None
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    asyncio.run(go())
+    assert w.store.alerts() == []
+    assert len(w.store.trades("Mine")) == 1

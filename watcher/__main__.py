@@ -2,6 +2,7 @@
 
     python -m watcher run                 start the live watcher
     python -m watcher add WALLET [...]    backfill and score wallets you already know
+    python -m watcher mine WALLET [...]   watch your own wallet (never used as a signal)
     python -m watcher discover MINT [...] score the early buyers of tokens that ran
     python -m watcher report              roster, scores and paper results
     python -m watcher ruggers             rebuild the rugger blacklist from past alerts
@@ -42,6 +43,20 @@ async def _add(s: Settings, wallets: list[str]) -> None:
         await rpc.close()
 
 
+async def _mine(s: Settings, wallets: list[str]) -> None:
+    store, rpc = Store(s.data_dir), _rpc(s)
+    try:
+        for w in wallets:
+            store.mark_mine(w)
+            n = await backfill(rpc, store, w, s.backfill_tx)
+            sc = rescore(store, w, s)
+            print(f"{w}: marked as yours, {n} new trades, {sc.closed} closed, "
+                  f"{sc.pnl_sol:+.2f} SOL (paper stats only, never a signal)")
+    finally:
+        store.save()
+        await rpc.close()
+
+
 async def _discover(s: Settings, mints: list[str]) -> None:
     store, rpc = Store(s.data_dir), _rpc(s)
     try:
@@ -59,6 +74,7 @@ def _report(s: Settings) -> None:
     print(f"Wallets tracked: {len(rows)}  "
           f"qualified: {len(store.by_status('qualified'))}  "
           f"probation: {len(store.by_status('probation'))}  "
+          f"yours: {len(store.by_status('mine'))}  "
           f"known ruggers: {len(load_ruggers(s.rugger_file))}")
     print(f"{'wallet':44} {'status':10} {'trades':>6} {'win':>5} {'pnl SOL':>8} "
           f"{'recent':>6} {'hold':>6}")
@@ -139,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run")
     sub.add_parser("add").add_argument("wallets", nargs="+")
+    sub.add_parser("mine").add_argument("wallets", nargs="+")
     sub.add_parser("discover").add_argument("mints", nargs="+")
     sub.add_parser("report")
     sub.add_parser("ruggers")
@@ -162,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
             pass
     elif args.cmd == "add":
         asyncio.run(_add(s, args.wallets))
+    elif args.cmd == "mine":
+        asyncio.run(_mine(s, args.wallets))
     elif args.cmd == "discover":
         asyncio.run(_discover(s, args.mints))
     elif args.cmd == "report":
