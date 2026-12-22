@@ -1,14 +1,31 @@
 """
 analytics/go_live_gate.py
 
-Reads the bot's local state (logs/) and emits a pass/fail verdict on
-the 5 criteria you need to hit before risking real money again.
+Reads a strategy's local paper book (logs/) and emits a pass/fail verdict
+on the criteria you need to hit before risking real money.
 
-The 5 criteria
---------------
+Default: the graduation sniper
+------------------------------
+Reads logs/graduation_trades.jsonl, written by tools/graduation_sniper.py.
+Only closes tagged era "scalp_v3" are judged; the 54 older trades came from
+a different exit structure and are never pooled in. Every check must pass:
+
+1. The log exists and every line in it is readable.
+2. ≥ 30 closed trades AND a win rate strictly above 60%. This rule was
+   written before the data came in (Trigger 6), so there is no flag or env
+   var to loosen it.
+3. EV per trade > 0.
+4. PnL-weighted WR breakeven: avg_win × WR > |avg_loss| × (1-WR).
+5. No single ticker contributes > MAX_SYMBOL_PCT (default 25%) of total PnL.
+
+rug_memory and auto_tuner belong to the main bot, so they are not checked.
+Anything that can't be evaluated is a fail, never a pass.
+
+--strategy main: the original bot
+---------------------------------
 1. EV per trade > 0 after ≥ MIN_TRADES (default 200).
-2. PnL-weighted WR breakeven: avg_win × WR > |avg_loss| × (1-WR).
-3. No single ticker contributes > MAX_SYMBOL_PCT (default 25%) of total PnL.
+2. PnL-weighted WR breakeven, as above.
+3. Symbol concentration, as above.
 4. rug_memory has accumulated ≥ MIN_RUG_RECORDS (default 5) patterns
    — proves the learn-from-losers loop has data to act on.
 5. auto_tuner.adjustment_count ≥ MIN_AUTO_TUNES (default 5) AND
@@ -17,18 +34,21 @@ The 5 criteria
 
 Usage
 -----
-    python -m analytics.go_live_gate              # default thresholds
-    python -m analytics.go_live_gate --min-trades 100 --json
+    python -m analytics.go_live_gate              # graduation sniper
+    python -m analytics.go_live_gate --json
     python -m analytics.go_live_gate --logs-dir /path/to/other/logs
+    python -m analytics.go_live_gate --strategy main --min-trades 100
 
 Exit codes
 ----------
-    0 = GO (all 5 pass)
-    1 = NO-GO (any fail)
-    2 = INSUFFICIENT DATA (some criteria can't be evaluated yet)
+    0 = GO (every criterion passes)
+    1 = NO-GO (any fail; for the sniper, missing or bad data too)
+    2 = INSUFFICIENT DATA (--strategy main only)
 
 Notes
 -----
+- A GO covers only the strategy named in the output. This tool reports; it
+  does not switch live trading on.
 - Reads directly from logs/ files + the bot's modules. Does NOT poll the
   HTTP dashboard, so it works whether the bot is running or not.
 - Designed to be checked into git so the gate is the same artifact the
@@ -39,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import json as _json
+import math
 import os
 import sys
 from collections import defaultdict
@@ -59,6 +80,15 @@ DEFAULT_MAX_SYMBOL_PCT = float(os.environ.get("GATE_MAX_SYMBOL_PCT", 0.25))
 DEFAULT_MIN_RUG_RECORDS = int(os.environ.get("GATE_MIN_RUG_RECORDS", 5))
 DEFAULT_MIN_AUTO_TUNES = int(os.environ.get("GATE_MIN_AUTO_TUNES",  5))
 DEFAULT_MAX_OFFSET     = int(os.environ.get("GATE_MAX_OFFSET",      10))
+
+# ── Graduation sniper ────────────────────────────────────────────────────────
+# Pinned here rather than imported: if the sniper bumps its era, the rule has
+# to be re-decided for the new structure, not silently carried over. A test
+# checks that these still match tools/graduation_sniper.py.
+SNIPER_LOG_NAME     = "graduation_trades.jsonl"
+SNIPER_ERA          = "scalp_v3"
+SNIPER_MIN_CLOSES   = 30
+SNIPER_MIN_WIN_RATE = 0.60      # must be strictly above
 
 
 @dataclass
@@ -159,6 +189,88 @@ def _check_auto_tuner(min_adjustments: int, max_offset: int) -> Verdict:
                    f"(cap |{max_offset}|) · effective {s.get('effective')}/100")
 
 
+# ── Graduation sniper checks ─────────────────────────────────────────────────
+
+class SniperDataError(Exception):
+    """The sniper's paper book can't be trusted as a basis for a verdict."""
+
+
+def load_sniper_closes(path: Path) -> tuple[list[dict], int]:
+    """Return (scalp_v3 closes, number of closes from other eras).
+
+    Raises SniperDataError on anything unreadable. A line we can't parse
+    might be a loss, so skipping it could turn a NO-GO into a GO.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise SniperDataError(f"no paper book at {path}") from None
+    except (OSError, UnicodeDecodeError) as e:
+        raise SniperDataError(f"can't read {path}: {e}") from e
+    if not text.strip():
+        raise SniperDataError(f"{path} is empty")
+
+    closes: list[dict] = []
+    other_eras = 0
+    for lineno, line in enumerate(text.split("\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = _json.loads(line)
+        except ValueError:
+            raise SniperDataError(f"line {lineno} of {path} is not valid JSON") from None
+        if not isinstance(rec, dict) or not isinstance(rec.get("event"), str):
+            raise SniperDataError(f"line {lineno} of {path} is not an event record")
+        if rec["event"] != "close":
+            continue
+        if rec.get("era") != SNIPER_ERA:
+            other_eras += 1
+            continue
+        pnl = rec.get("pnl_sol")
+        if isinstance(pnl, bool) or not isinstance(pnl, (int, float)) or not math.isfinite(pnl):
+            raise SniperDataError(f"line {lineno} of {path}: close has no usable pnl_sol ({pnl!r})")
+        if not isinstance(rec.get("symbol"), str):
+            raise SniperDataError(f"line {lineno} of {path}: close has no symbol")
+        closes.append(rec)
+    return closes, other_eras
+
+
+def _check_sniper_win_rate(closes: list[dict]) -> Verdict:
+    name = "2. Win rate > 60% on ≥ 30"
+    n = len(closes)
+    if n < SNIPER_MIN_CLOSES:
+        return Verdict(name, False,
+                       f"only {n} {SNIPER_ERA} closes — need ≥ {SNIPER_MIN_CLOSES}")
+    wins = sum(1 for t in closes if t["pnl_sol"] > 0)
+    wr = wins / n
+    return Verdict(name, wr > SNIPER_MIN_WIN_RATE,
+                   f"{wins}/{n} wins = {wr:.1%} · need > {SNIPER_MIN_WIN_RATE:.0%}")
+
+
+def run_sniper_gate(log_path: Path, *,
+                    max_symbol_pct: float = DEFAULT_MAX_SYMBOL_PCT) -> list[Verdict]:
+    data_check = "1. Paper book readable"
+    try:
+        closes, other_eras = load_sniper_closes(log_path)
+    except SniperDataError as e:
+        return [Verdict(data_check, False, str(e))]
+
+    shared = [
+        ("3. EV per trade > 0", _check_ev_per_trade(closes, SNIPER_MIN_CLOSES)),
+        ("4. Payoff > breakeven", _check_payoff_breakeven(closes)),
+        (f"5. No symbol > {max_symbol_pct:.0%} of PnL",
+         _check_symbol_concentration(closes, max_symbol_pct)),
+    ]
+    return [
+        Verdict(data_check, True,
+                f"{len(closes)} {SNIPER_ERA} closes · "
+                f"{other_eras} from other eras ignored"),
+        _check_sniper_win_rate(closes),
+        # `is True`: "can't evaluate" (None) counts as a fail here.
+        *(Verdict(name, v.passed is True, v.detail) for name, v in shared),
+    ]
+
+
 # ── Driver ──────────────────────────────────────────────────────────────────
 
 def run_gate(*,
@@ -177,23 +289,37 @@ def run_gate(*,
     ]
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[1] if __doc__ else "")
-    p.add_argument("--min-trades",      type=int,   default=DEFAULT_MIN_TRADES)
+    p.add_argument("--strategy", choices=("sniper", "main"), default="sniper",
+                   help="which paper book to judge (default: graduation sniper)")
+    p.add_argument("--logs-dir", type=Path, default=None,
+                   help="sniper only: directory holding " + SNIPER_LOG_NAME)
     p.add_argument("--max-symbol-pct",  type=float, default=DEFAULT_MAX_SYMBOL_PCT)
-    p.add_argument("--min-rug-records", type=int,   default=DEFAULT_MIN_RUG_RECORDS)
-    p.add_argument("--min-auto-tunes",  type=int,   default=DEFAULT_MIN_AUTO_TUNES)
-    p.add_argument("--max-offset",      type=int,   default=DEFAULT_MAX_OFFSET)
+    main_only = p.add_argument_group("--strategy main only")
+    main_only.add_argument("--min-trades",      type=int)
+    main_only.add_argument("--min-rug-records", type=int)
+    main_only.add_argument("--min-auto-tunes",  type=int)
+    main_only.add_argument("--max-offset",      type=int)
     p.add_argument("--json", action="store_true", help="machine-readable output")
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
-    verdicts = run_gate(
-        min_trades      = args.min_trades,
-        max_symbol_pct  = args.max_symbol_pct,
-        min_rug_records = args.min_rug_records,
-        min_auto_tunes  = args.min_auto_tunes,
-        max_offset      = args.max_offset,
-    )
+    main_overrides = {k: v for k in ("min_trades", "min_rug_records",
+                                     "min_auto_tunes", "max_offset")
+                      if (v := getattr(args, k)) is not None}
+    if args.strategy == "sniper":
+        if main_overrides:
+            flags = ", ".join("--" + k.replace("_", "-") for k in main_overrides)
+            p.error(f"{flags} only applies to --strategy main; the sniper rule is fixed")
+        logs_dir = args.logs_dir or ROOT / "logs"
+        label = f"graduation sniper ({SNIPER_ERA})"
+        verdicts = run_sniper_gate(logs_dir / SNIPER_LOG_NAME,
+                                   max_symbol_pct=args.max_symbol_pct)
+    else:
+        if args.logs_dir is not None:
+            p.error("--logs-dir only applies to --strategy sniper")
+        label = "main bot"
+        verdicts = run_gate(max_symbol_pct=args.max_symbol_pct, **main_overrides)
 
     if args.json:
         print(_json.dumps([{"name": v.name, "passed": v.passed, "detail": v.detail}
@@ -201,7 +327,7 @@ def main() -> int:
     else:
         bar = "─" * 76
         print(bar)
-        print("  GO-LIVE GATE  ·  5 criteria  ·  fail-shut by default")
+        print(f"  GO-LIVE GATE  ·  {label}  ·  fail-shut by default")
         print(bar)
         for v in verdicts:
             print(f"  {v.symbol}  {v.name:<32} {v.detail}")
@@ -218,7 +344,7 @@ def main() -> int:
             print(f"  VERDICT: ·  INSUFFICIENT DATA ({nones} criterion not yet evaluable)")
         return 2
     if not args.json:
-        print("  VERDICT: ✓  GO — all 5 criteria pass")
+        print(f"  VERDICT: ✓  GO — all {len(verdicts)} criteria pass for the {label}")
     return 0
 
 
