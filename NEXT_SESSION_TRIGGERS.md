@@ -263,10 +263,13 @@ cd /c/Users/denni/OneDrive/Desktop/pump.bot2.0 && python -m tools.grad_report
 ## Trigger 7 — Wire go_live_gate to the graduation book (opened 2026-07-22, shipped 2026-12-22)
 
 Shipped. `python -m analytics.go_live_gate` now judges the graduation
-sniper's `scalp_v3` closes in `logs/graduation_trades.jsonl` against the
+sniper's `scalp_v4` closes in `logs/graduation_trades.jsonl` against the
 Trigger 6 rule (≥ 30 closes, win rate > 60%) plus positive EV, payoff and
 symbol concentration. Missing or malformed data is a NO-GO. The old main-bot
 gate is still there as `--strategy main`.
+
+`scalp_v4` (2026-12-22) marks trades under the 2026-12-15 cost model. The
+count toward 30 restarts there: `scalp_v3` closes are not counted.
 
 ---
 

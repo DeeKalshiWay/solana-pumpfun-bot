@@ -90,7 +90,7 @@ class TestSymbolConcentration:
 
 # ── Graduation sniper ────────────────────────────────────────────────────────
 
-def _close(pnl_sol, i: int = 0, era: str | None = "scalp_v3") -> dict:
+def _close(pnl_sol, i: int = 0, era: str | None = "scalp_v4") -> dict:
     rec = {"event": "close", "mint": f"mint{i}", "symbol": f"SYM{i}",
            "pnl_sol": pnl_sol, "strategy": "graduation_sniper"}
     if era is not None:         # the 54 pre-rewire closes carry no era at all
@@ -98,7 +98,7 @@ def _close(pnl_sol, i: int = 0, era: str | None = "scalp_v3") -> dict:
     return rec
 
 
-def _book(wins: int, losses: int, era: str | None = "scalp_v3",
+def _book(wins: int, losses: int, era: str | None = "scalp_v4",
           win: float = 0.01, loss: float = -0.01) -> list[dict]:
     pnls = [win] * wins + [loss] * losses
     return [_close(p, i, era) for i, p in enumerate(pnls)]
@@ -120,7 +120,7 @@ def gate(tmp_path, capsys):
 
 class TestSniperGate:
     def test_passes_on_a_good_book(self, gate):
-        noise = [{"event": "open", "era": "scalp_v3"}, {"event": "skip"},
+        noise = [{"event": "open", "era": "scalp_v4"}, {"event": "skip"},
                  {"event": "tail_close", "pnl_sol": -9.0}]
         code, checks = gate(noise + _book(21, 9))
         assert code == 0
@@ -159,7 +159,7 @@ class TestSniperGate:
 
 
 class TestSniperMixedEras:
-    @pytest.mark.parametrize("old_era", [None, "scalp_v2"])
+    @pytest.mark.parametrize("old_era", [None, "scalp_v3"])
     def test_old_wins_cannot_top_up_the_count(self, gate, old_era):
         code, checks = gate(_book(54, 0, era=old_era) + _book(15, 5))
         assert code == 1

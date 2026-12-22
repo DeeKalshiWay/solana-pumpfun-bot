@@ -7,8 +7,10 @@ on the criteria you need to hit before risking real money.
 Default: the graduation sniper
 ------------------------------
 Reads logs/graduation_trades.jsonl, written by tools/graduation_sniper.py.
-Only closes tagged era "scalp_v3" are judged; the 54 older trades came from
-a different exit structure and are never pooled in. Every check must pass:
+Only closes tagged era "scalp_v4" are judged: the scalp-only exits under the
+2026-12-15 cost model. scalp_v3 closes mix in fills from before those costs,
+and the 54 oldest trades had a different exit structure, so neither is ever
+pooled in. Every check must pass:
 
 1. The log exists and every line in it is readable.
 2. ≥ 30 closed trades AND a win rate strictly above 60%. This rule was
@@ -86,7 +88,7 @@ DEFAULT_MAX_OFFSET     = int(os.environ.get("GATE_MAX_OFFSET",      10))
 # to be re-decided for the new structure, not silently carried over. A test
 # checks that these still match tools/graduation_sniper.py.
 SNIPER_LOG_NAME     = "graduation_trades.jsonl"
-SNIPER_ERA          = "scalp_v3"
+SNIPER_ERA          = "scalp_v4"
 SNIPER_MIN_CLOSES   = 30
 SNIPER_MIN_WIN_RATE = 0.60      # must be strictly above
 
@@ -196,7 +198,7 @@ class SniperDataError(Exception):
 
 
 def load_sniper_closes(path: Path) -> tuple[list[dict], int]:
-    """Return (scalp_v3 closes, number of closes from other eras).
+    """Return (scalp_v4 closes, number of closes from other eras).
 
     Raises SniperDataError on anything unreadable. A line we can't parse
     might be a loss, so skipping it could turn a NO-GO into a GO.

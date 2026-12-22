@@ -221,7 +221,11 @@ SHADOW_ZONE_MAX_REAL_SOL = 84.5
 # before/after comparison the rewire is a bet on cannot be made cleanly —
 # stall_stop and no-runway entries simply stop existing, which would silently
 # flatter any pooled statistic. Bump this on any future structural change.
-STRATEGY_ERA = "scalp_v3"
+#
+# scalp_v3 -> scalp_v4 (2026-12-22): same exit structure, new cost model. Since
+# 2026-12-15 fills also pay sandwich, dropped-tx and failed-tx costs, so v3
+# closes mix cheaper and dearer fills. The go-live gate counts v4 only.
+STRATEGY_ERA = "scalp_v4"
 
 # --- Ops --------------------------------------------------------------------------
 # --- Hour filter (2026-07-21) -----------------------------------------------
