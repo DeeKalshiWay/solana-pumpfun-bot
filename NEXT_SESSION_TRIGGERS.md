@@ -260,15 +260,16 @@ cd /c/Users/denni/OneDrive/Desktop/pump.bot2.0 && python -m tools.grad_report
 
 ---
 
-## Trigger 7 — Wire go_live_gate to the graduation book (opened 2026-07-22)
+## Trigger 7 — Wire go_live_gate to the graduation book (opened 2026-07-22, shipped 2026-12-22)
 
-`analytics/go_live_gate.py` reads the MAIN bot's trade DB and reports
-"no trades on disk yet" for criteria 1-3. It has never evaluated the
-graduation strategy, so the gate that is supposed to guard going live is blind
-to the only strategy being actively developed. Wire it to
-`logs/graduation_trades.jsonl` before any live-capital discussion.
+Shipped. `python -m analytics.go_live_gate` now judges the graduation
+sniper's `scalp_v4` closes in `logs/graduation_trades.jsonl` against the
+Trigger 6 rule (≥ 30 closes, win rate > 60%) plus positive EV, payoff and
+symbol concentration. Missing or malformed data is a NO-GO. The old main-bot
+gate is still there as `--strategy main`.
 
-No wait condition — ship whenever there is bandwidth. Blocking for go-live.
+`scalp_v4` (2026-12-22) marks trades under the 2026-12-15 cost model. The
+count toward 30 restarts there: `scalp_v3` closes are not counted.
 
 ---
 
@@ -279,4 +280,4 @@ Operator prompts that bypass triggers:
 - "ship rugcheck pre-buy" → Trigger 4
 - ~~"ship graduation telegram alerts" → Trigger 5~~ (shipped 2026-07-22)
 - "read out the scalp results" → Trigger 6
-- "wire the go-live gate to graduation" → Trigger 7
+- ~~"wire the go-live gate to graduation" → Trigger 7~~ (shipped 2026-12-22)
